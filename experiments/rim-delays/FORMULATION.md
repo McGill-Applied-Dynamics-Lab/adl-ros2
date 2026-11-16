@@ -66,7 +66,7 @@ delay sequence at a given condition: one seed per condition, $s$ on the feedback
 the command link.
 
 - **Constant** ($T$ = 0, 850 ms, 2.6 s): $d = T/2$ on each link.
-- **5G**: a replay of the lab's 5G round-trip measurements (`src/teleop/network_sim/data/5G-data.csv`,
+- **5G**: a replay of the lab's 5G round-trip measurements (`python/fr3_haptic/data/5G-data.csv`,
   condition 5G: four recordings from 2022, 21 000 samples, median 40 ms, p95 74 ms, p99 81 ms,
   max 637 ms). Each link replays the trace in order, from a start index drawn from its seed, one
   sample per 10 ms of send time, halved to a one-way delay:

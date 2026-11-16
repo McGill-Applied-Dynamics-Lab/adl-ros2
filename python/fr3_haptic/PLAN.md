@@ -109,7 +109,7 @@ method (so the server-side `K`, `D` cannot drift from what ZOH assumes), with de
   20 ± 5 ms command at 100 Hz → sample age max 51 ms, delivery gap max 28 ms, no trip.
 - [ ] RIM model from the same controller tick as the sample (add `q`, `dq` to `ee_state`), so both carry
   the same delay draw (today: same distribution, independent draws).
-- [ ] 5G trace replay (`src/teleop/network_sim/data/5G-data.csv`, round-trip latencies: halve per link).
+- [ ] 5G trace replay (`python/fr3_haptic/data/5G-data.csv`, round-trip latencies: halve per link).
 
 ### Phase 3 — bring-up and system ID (hardware)
 0. Without `--force`: `ros2 topic hz /fr3/osc/ee_state`; the arm follows the handle; check the printed

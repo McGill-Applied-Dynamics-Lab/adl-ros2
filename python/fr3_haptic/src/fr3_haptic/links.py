@@ -28,7 +28,7 @@ from haptic_teleop import DelayConfig, DelayLine, ModelMailbox, PlantMailbox, Ra
 __all__ = ["DelayedModelWriter", "DelayedPlant", "DelayedPlantWriter", "Links", "LinksConfig", "load_delay_trace"]
 
 PUMP_HZ = 1000.0
-TRACE_5G = Path(__file__).resolve().parents[4] / "src/teleop/network_sim/data/5G-data.csv"
+TRACE_5G = Path(__file__).resolve().parents[2] / "data/5G-data.csv"
 
 
 def load_delay_trace(source: str, filters: dict[str, str] | None = None, scale: float = 0.5) -> tuple[float, ...]:
@@ -36,7 +36,7 @@ def load_delay_trace(source: str, filters: dict[str, str] | None = None, scale: 
 
     Args:
         source: a CSV with a ``latency`` column [ms], or ``5g`` for the lab's 5G round-trip
-            measurements (``src/teleop/network_sim/data/5G-data.csv``: columns ``condition``
+            measurements (``python/fr3_haptic/data/5G-data.csv``: columns ``condition``
             (5G, 5GE), ``server``, ``location``, ``record_time``).
         filters: keep only the rows whose columns equal these values, e.g. ``{"condition": "5G"}``.
         scale: factor on every latency; 0.5 turns a round trip into one link's delay.

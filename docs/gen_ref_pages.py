@@ -12,9 +12,6 @@ package_paths = {
     "robot_tasks": "src/robot_tasks/robot_tasks",
     "franka_rim": "src/robot_arm/franka_rim/franka_rim",
     "isaac_sim_ros": "src/robot_arm/isaac_sim_ros/isaac_sim_ros",
-    "teleop": "src/teleop/teleop/teleop",
-    "inverse3_ros2": "src/teleop/inverse3_ros2/inverse3_ros2",
-    "network_sim": "src/teleop/network_sim/network_sim",
 }
 
 nav_lines = []

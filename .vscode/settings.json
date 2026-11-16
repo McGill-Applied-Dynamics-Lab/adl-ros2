@@ -16,7 +16,6 @@
         "${workspaceFolder}/src/arm_interfaces",
         "${workspaceFolder}/src/robot_arm",
         "${workspaceFolder}/src/robot_tasks",
-        "${workspaceFolder}/src/teleop",
         "${workspaceFolder}/src/robot_arm/arm_client_rim",
         "${workspaceFolder}/build_humble",
         "${workspaceFolder}/install_humble",

@@ -62,9 +62,6 @@ Tests for the python-only package in `python/` (`fr3_haptic`): `pixi run -e humb
 - **adg_ros2_utils** — general ROS2 utilities
 - **robot_tasks** — task automation and experiment pipelines
 - **robot_arm/franka_rim** — Reduced Interface Model computation for FR3
-- **teleop/teleop** — main teleoperation package
-- **teleop/inverse3_ros2** — Inverse3 haptic device integration
-- **teleop/network_sim** — network simulation for teleoperation
 
 ## Python-only Packages
 

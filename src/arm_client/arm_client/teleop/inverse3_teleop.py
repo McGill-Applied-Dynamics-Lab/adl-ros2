@@ -9,8 +9,6 @@ import orjson
 import websockets
 from scipy.spatial.transform import Rotation as R
 
-from arm_client.teleop.base_teleop import BaseTeleop
-
 _AXIS_TO_INDEX = {"x": 0, "y": 1, "z": 2}
 
 
@@ -479,11 +477,6 @@ class Inverse3Device:
         """Return the transformation matrix from I3 base frame to I3 origin frame."""
         return self._T_BI3_OI3
 
-    @property
-    def robot_transform(self) -> np.ndarray:
-        """Return T_BI3_robot, the transformation matrix from I3 base frame to I3 robot frame."""
-        return self._T_BI3_robot
-
     def apply_force(self, force: np.ndarray) -> None:
         """Apply a raw 3D force command to the device.
 
@@ -498,86 +491,3 @@ class Inverse3Device:
         else:
             self.i3_interface.apply_force(np.zeros(3))
 
-
-class Inverse3Teleop(BaseTeleop):
-    """To Teleop the Franka Arm with an Inverse 3 device.
-
-    Args:
-        BaseTeleop (_type_): _description_
-    """
-
-    # -------------------
-    # RIM Teleop
-    # -------------------
-    def get_interface_state(self) -> Tuple[np.ndarray, np.ndarray]:
-        """Return reduced interface position/velocity as shape (1,) arrays."""
-        pos, vel = self.get_state_robot()
-        if self._interface_initial_pos is None:
-            self._interface_initial_pos = pos.copy()
-        delta_robot = self.config.interface_workspace_scale * (pos - self._interface_initial_pos)
-        vel_robot = self.config.interface_workspace_scale * vel
-        return np.array([delta_robot[self._interface_axis_idx]], dtype=float), np.array(
-            [vel_robot[self._interface_axis_idx]], dtype=float
-        )
-
-    def set_interface_force(self, force: np.ndarray) -> None:
-        """Render reduced 1D force onto the configured interface axis."""
-        command_robot = np.zeros(3, dtype=float)
-        if self.enable_force_feedback:
-            scaled = float(
-                np.clip(
-                    self.config.interface_force_scale * force[0],
-                    -self.force_cap,
-                    self.force_cap,
-                )
-            )
-            command_robot[self._interface_axis_idx] = scaled
-        command_haptic = self._map_robot_vector_to_haptic(command_robot)
-        self.apply_force(command_haptic)
-
-    @property
-    def target_position(self) -> np.ndarray:
-        """Returns the relative target workspace position mapped to the robot."""
-        if not self.i3_interface.is_connected() or self._i3_initial_pos is None:
-            return self._robot_initial_pos
-
-        pos, _ = self.get_device_state()
-        delta_i3 = pos - self._i3_initial_pos
-
-        # Note: Depending on Inverse3 physical setup versus the Franka base frame,
-        # cross-axis configurations might be needed here (e.g. mapping X to Y).
-        # This mapping is now handled by the explicit haptic->robot frame transform.
-        delta_franka = self.scale * self._map_haptic_vector_to_robot(delta_i3)
-        return self._robot_initial_pos + delta_franka
-
-    @property
-    def target_orientation(self) -> np.ndarray:
-        """Returns the fixed target orientation in (w, x, y, z)."""
-        return self._target_orientation
-
-    def provide_feedback(self, actual_robot_pos: np.ndarray) -> None:
-        """
-        Calculates and applies the virtual coupling force acting as an impedance spring
-        based on the physical robot positional lag versus the target.
-        """
-        if not self.i3_interface.is_connected() or not self.enable_force_feedback:
-            self.apply_force(np.zeros(3))
-            return
-
-        current_i3_pos, _ = self.update_device_state()
-
-        # Map actual robot position back down into the Inverse3 scale.
-        # This tells us where the Inverse3 'should' feel the physical boundary.
-        actual_franka_delta = actual_robot_pos - self._robot_initial_pos
-        target_i3_pos = self._i3_initial_pos + self._map_robot_vector_to_haptic(actual_franka_delta / self.scale)
-
-        # Virtual spring pulling I3 physically towards the real target limit
-        error_i3 = target_i3_pos - current_i3_pos
-        force = error_i3 * self.stiffness
-
-        # Basic force capping for safety
-        force_norm = np.linalg.norm(force)
-        if force_norm > self.force_cap:
-            force = (force / force_norm) * self.force_cap
-
-        self.apply_force(force)
