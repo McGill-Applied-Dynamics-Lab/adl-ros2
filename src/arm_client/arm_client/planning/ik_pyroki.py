@@ -6,19 +6,18 @@ import sys
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from scipy.spatial.transform import Rotation, Slerp
-
-from arm_client.planning.types import CartesianWaypoint, PlannedJointTrajectory
-
 import jax
 import jax.numpy as jnp
 import jax_dataclasses as jdc
 import jaxlie
 import jaxls
+import numpy as np
 import pyroki as pk
 import yourdfpy
 from ament_index_python.packages import get_package_share_directory
+from scipy.spatial.transform import Rotation, Slerp
+
+from arm_client.planning.types import CartesianWaypoint, PlannedJointTrajectory
 
 
 def _configure_quiet_ik_logging() -> None:

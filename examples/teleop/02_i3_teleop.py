@@ -2,14 +2,11 @@
 """Example showing how to use `Robot.online_planning()` with Inverse3 haptic device for continuous teleoperation."""
 
 import time
+
 import numpy as np
-
-from arm_client.robot import Robot, Pose
-from arm_client.teleop.inverse3_teleop import Inverse3Device, Inverse3Config
 from arm_client.planning.types import PlannedJointTrajectory
-
-from jaxlie import SE3
-import jax.numpy as jnp
+from arm_client.robot import Pose, Robot
+from arm_client.teleop.inverse3_teleop import Inverse3Config, Inverse3Device
 
 
 def main():

@@ -1,9 +1,9 @@
 """Example on how to control the Franka gripper with YAML configuration"""
 
 import time
-from pathlib import Path
 
 from arm_client.gripper.franka_hand import Gripper, GripperConfig
+
 from arm_client import CONFIG_DIR
 
 # Option 1: Use default configuration

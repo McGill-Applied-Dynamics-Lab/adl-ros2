@@ -1,6 +1,5 @@
-from pathlib import Path
-
 import importlib.metadata
+from pathlib import Path
 
 try:
     __version__ = importlib.metadata.version("arm_client")

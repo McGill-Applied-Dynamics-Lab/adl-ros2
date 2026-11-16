@@ -7,15 +7,12 @@ Run manually (not a pytest file):
 from __future__ import annotations
 
 import argparse
-import math
 import time
 
 import numpy as np
 import viser
-
-from scipy.spatial.transform import Rotation as R
-
 from arm_client.teleop.inverse3_teleop import Inverse3Config, Inverse3Device
+from scipy.spatial.transform import Rotation as R
 
 
 def _set_frame_pose(handle, position: np.ndarray, wxyz: np.ndarray) -> None:

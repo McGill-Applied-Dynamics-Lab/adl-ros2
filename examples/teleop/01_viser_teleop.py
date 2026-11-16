@@ -2,17 +2,12 @@
 """Example showing how to use `Robot.online_planning()` with IK-planned continuous trajectories."""
 
 import time
-import numpy as np
 
+import numpy as np
+from arm_client.planning.types import PlannedJointTrajectory
 from arm_client.robot import Robot
 from arm_client.teleop.viser_teleop import ViserTeleop
-from arm_client.planning.types import PlannedJointTrajectory
-
 from jaxlie import SE3
-import jax.numpy as jnp
-
-import jax
-import os
 
 LOOP_HZ = 5
 

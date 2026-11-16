@@ -27,6 +27,7 @@ Example:
 
 from typing import Optional
 
+import numpy as np
 from control_msgs.action import FollowJointTrajectory
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
@@ -35,8 +36,6 @@ from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from arm_client.planning.types import PlannedJointTrajectory
 from arm_client.utils.futures import wait_for_future
-
-import numpy as np
 
 
 class JointTrajectoryControllerClient(ActionClient):

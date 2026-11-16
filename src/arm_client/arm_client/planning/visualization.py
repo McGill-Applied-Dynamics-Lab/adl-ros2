@@ -1,13 +1,11 @@
 """Optional trajectory visualization helpers using viser."""
 
 import time
-from typing import Any
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 import pyroki as pk
-
 import viser
+from scipy.spatial.transform import Rotation
 from viser.extras import ViserUrdf
 
 from arm_client.planning.ik_pyroki import load_fr3_urdf
