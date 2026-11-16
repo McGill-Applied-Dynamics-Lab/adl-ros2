@@ -26,9 +26,8 @@ sys.path[:0] = [str(HERE.parent / "exp"), str(HERE.parent)]
 for src in (REPO / "python/fr3_haptic/src", REPO / "external/adl-python/packages/experiment_logger/src"):
     sys.path.append(str(src))
 
-import numpy as np  # noqa: E402
-
 import exp_metrics  # noqa: E402
+import numpy as np  # noqa: E402
 from common import OUT, collect  # noqa: E402
 from runs import load_run  # noqa: E402
 

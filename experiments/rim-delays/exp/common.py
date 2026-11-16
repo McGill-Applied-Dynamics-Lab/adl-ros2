@@ -40,8 +40,12 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 HERE = Path(__file__).resolve().parent
 RIM = HERE.parent
@@ -121,8 +125,8 @@ def script_seconds(flags: dict) -> float | None:
     """How long the scripted leader of these flags takes [s] (``None`` for the Inverse3)."""
     if flags.get("device") != "scripted":
         return None
-    from fr3_haptic.teleop import build_parser, script_config
     from fr3_haptic.scripted import Script
+    from fr3_haptic.teleop import build_parser, script_config
 
     args = build_parser().parse_args(to_argv({k: v for k, v in flags.items() if k.startswith("script") or k in (
         "device", "contact_surface")}))
@@ -176,7 +180,6 @@ def held_mass_with_armature(start_position, directions: dict, armatures) -> "pd.
     with the motors' inertia, which the URDF leaves out. ``directions``: name → unit vector."""
     import pandas as pd
     import pinocchio as pin
-
     from lambda_map import Inertia
 
     q = start_inertia(start_position)["q"]

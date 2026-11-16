@@ -24,7 +24,6 @@ import exp_metrics
 import numpy as np
 from common import Condition, mass_along, parse, run_experiment, start_inertia
 
-
 # ------------------------------------------------------------------ the experiment
 METHODS = ["zoh", "proxy-god-object", "proxy-fixed-mass", "proxy-rim"]
 RTTS = {"zoh": [0, "5g", 850, 2600], "default": [0, 2600]}  # round trips [ms]; M3-M5 are flat in T

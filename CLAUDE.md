@@ -33,7 +33,7 @@ To run a single test file directly:
 pixi run -e humble pytest src/<package>/test/test_foo.py
 ```
 
-Tests for the python-only packages in `python/`: `pixi run -e humble test-py`.
+Tests for the python-only package in `python/` (`fr3_haptic`): `pixi run -e humble test-py`. The `adl-python` packages are tested in their own repo.
 
 ## Architecture
 
@@ -66,12 +66,20 @@ Tests for the python-only packages in `python/`: `pixi run -e humble test-py`.
 - **teleop/inverse3_ros2** — Inverse3 haptic device integration
 - **teleop/network_sim** — network simulation for teleoperation
 
-## Python-only Packages in `python/`
+## Python-only Packages
 
 Plain Python packages (no `package.xml`), installed into the pixi env as editable `[pypi-dependencies]` — not built by colcon.
 
+In `python/`:
+
+- **fr3_haptic** — haptic teleoperation of the real FR3; imports `arm_client`/`rclpy`, so it needs the colcon overlay sourced. Entry points: `fr3_teleop` (current, built on `haptic_teleop`), `fr3_haptic` (legacy RIM orchestrator), `fr3_plot`
+
+In the `external/adl-python` git submodule (`packages/`), shared with other repos — change them there, not here:
+
 - **pyrim** — ROS-free RIM core: interface frame, `RIMCalculator`, thread-safe `RIMIntegrator`, `RIM` facade
-- **rim_teleop** — RIM bilateral teleoperation for FR3; imports `arm_client`/`rclpy`, so it needs the colcon overlay sourced
+- **haptic_teleop** — ROS-free haptic loop process, rendering methods (ZOH, linear, TDPA, proxy), devices
+- **experiment_logger** — run logging and loading
+- **utilities** — shared helpers
 
 Put new code in `src/` as a colcon package if it needs ROS resources (msgs, launch, `ament_index` lookups); otherwise in `python/` with a `pyproject.toml` added to `pixi.toml`. Test with `pixi run -e humble test-py`.
 
@@ -119,9 +127,11 @@ Controller switching is explicit via controller_manager services. `Robot.home()`
 
 Do not assume synchronized sample counts between pose and joint streams. Always use explicit per-stream timestamps when computing derivatives, delays, or tracking error.
 
-## RIM Haptic Teleoperation (`rim_teleop` + `pyrim`)
+## RIM Haptic Teleoperation (`fr3_haptic` + `pyrim`)
 
 ### What it does
+This section describes the legacy RIM orchestrator (`fr3_haptic` command, [orchestrator.py](python/fr3_haptic/src/fr3_haptic/orchestrator.py)). The rim-delay experiments use `fr3_teleop` ([teleop.py](python/fr3_haptic/src/fr3_haptic/teleop.py)) instead, which runs the haptic loop in a separate ROS-free process; its module docstring is the reference.
+
 Implements real-time bilateral haptic teleoperation on the real FR3 via a Reduced Interface Model (RIM). The RIM acts as a physically consistent 1 kHz inertial proxy between the Haply Inverse3 haptic device and the 50 Hz robot controller, resolving unilateral contacts (e.g., table) locally at haptic rate without waiting for the control loop.
 
 ### Three-loop architecture
@@ -136,13 +146,13 @@ Implements real-time bilateral haptic teleoperation on the real FR3 via a Reduce
 ### Key files
 | File | Role |
 |------|------|
-| [python/rim_teleop/src/rim_teleop/orchestrator.py](python/rim_teleop/src/rim_teleop/orchestrator.py) | Top-level multi-rate coordinator; owns all threads |
-| [python/pyrim/src/pyrim/rim.py](python/pyrim/src/pyrim/rim.py) | `RIM` facade tying frame, calculator and integrator together |
-| [python/pyrim/src/pyrim/integrator.py](python/pyrim/src/pyrim/integrator.py) | `RIMIntegrator` — thread-safe RIM integrator with unilateral contact projection |
-| [python/pyrim/src/pyrim/calculator.py](python/pyrim/src/pyrim/calculator.py) | `RIMCalculator` — computes `M_eff`, `z_i`, `f_eff` from `DynModel` |
-| [python/rim_teleop/src/rim_teleop/adapters/model_estimator_adapter.py](python/rim_teleop/src/rim_teleop/adapters/model_estimator_adapter.py) | Pinocchio-based dynamics; produces `DynModel` from live robot state |
-| [python/rim_teleop/src/rim_teleop/adapters/teleop_interface_adapter.py](python/rim_teleop/src/rim_teleop/adapters/teleop_interface_adapter.py) | Extracts the interface axis from the 3D Inverse3 device; applies force cap and scale |
-| [python/rim_teleop/configs/rim_teleop_default.yaml](python/rim_teleop/configs/rim_teleop_default.yaml) | All tunable parameters: rates, interface stiffness/damping, contact surface, Inverse3 origin |
+| [python/fr3_haptic/src/fr3_haptic/orchestrator.py](python/fr3_haptic/src/fr3_haptic/orchestrator.py) | Top-level multi-rate coordinator; owns all threads |
+| [external/adl-python/packages/pyrim/src/pyrim/core/rim.py](external/adl-python/packages/pyrim/src/pyrim/core/rim.py) | `RIM` facade tying frame, calculator and integrator together |
+| [external/adl-python/packages/pyrim/src/pyrim/core/integrator.py](external/adl-python/packages/pyrim/src/pyrim/core/integrator.py) | `RIMIntegrator` — thread-safe RIM integrator with unilateral contact projection |
+| [external/adl-python/packages/pyrim/src/pyrim/core/calculator.py](external/adl-python/packages/pyrim/src/pyrim/core/calculator.py) | `RIMCalculator` — computes `M_eff`, `z_i`, `f_eff` from `DynModel` |
+| [python/fr3_haptic/src/fr3_haptic/adapters/model_estimator_adapter.py](python/fr3_haptic/src/fr3_haptic/adapters/model_estimator_adapter.py) | Pinocchio-based dynamics; produces `DynModel` from live robot state |
+| [python/fr3_haptic/src/fr3_haptic/adapters/teleop_interface_adapter.py](python/fr3_haptic/src/fr3_haptic/adapters/teleop_interface_adapter.py) | Extracts the interface axis from the 3D Inverse3 device; applies force cap and scale |
+| [python/fr3_haptic/configs/fr3_haptic_default.yaml](python/fr3_haptic/configs/fr3_haptic_default.yaml) | All tunable parameters: rates, interface stiffness/damping, contact surface, Inverse3 origin |
 
 ### Robot command pattern (OSC)
 The control loop sends two continuous commands via `Robot`:

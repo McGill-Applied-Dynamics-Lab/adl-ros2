@@ -10,7 +10,7 @@ from collections.abc import Callable
 import numpy as np
 from arm_client.robot import Pose, Robot
 from arm_client.teleop.inverse3_teleop import Inverse3Device
-from pyrim import RIM, InterfaceFrame, RIMCalculator, RIMIntegrator
+from pyrim import RIM, DynModel, InterfaceFrame, RIMCalculator, RIMIntegrator
 from scipy.spatial.transform import Rotation
 
 from arm_client import CONFIG_DIR

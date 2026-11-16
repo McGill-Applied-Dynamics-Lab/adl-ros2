@@ -15,7 +15,6 @@ from __future__ import annotations
 import exp_metrics
 from common import Condition, mass_along, parse, run_experiment, start_inertia
 
-
 METHODS = ["zoh", "proxy-god-object", "proxy-fixed-mass", "proxy-rim"]
 SPEEDS = [0.01, 0.05, 0.10, 0.20]  # approach speeds [m/s]
 SPEED_SWEEP_RTT = 850  # [ms]
