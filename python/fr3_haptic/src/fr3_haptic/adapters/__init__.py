@@ -1,7 +1,5 @@
-"""ROS/device adapter layer for RIM teleoperation."""
+"""Adapters between the live robot and the RIM model."""
 
-from ..data.logger import ExperimentLogger
 from .model_estimator_adapter import RobotModelAdapter
-from .teleop_interface_adapter import TeleopInterfaceAdapter
 
-__all__ = ["ExperimentLogger", "RobotModelAdapter", "TeleopInterfaceAdapter"]
+__all__ = ["RobotModelAdapter"]

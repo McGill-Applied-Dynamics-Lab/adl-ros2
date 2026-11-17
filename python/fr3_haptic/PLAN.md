@@ -52,7 +52,7 @@ along the axis. `PlantState.lam` is the operator-should-feel sign, i.e. its nega
 - [x] pixi: `pyrim`, `haptic_teleop`, `experiment_logger`, `utilities` from the submodule; remove `python/pyrim`.
 - [x] Rename `python/rim_teleop` → `python/fr3_haptic` (legacy orchestrator ported to adl-python `pyrim`; 15/15 tests pass).
 - [x] adl-python: declare `websockets` in `haptic_teleop` (submodule branch `feat/fr3-haptic`, not pushed); adl-python tests pass in the `humble` env (Python 3.12, 312 tests).
-- [ ] `CLAUDE.md`: update the RIM section for `fr3_haptic` (deferred to Phase 2; `main` has uncommitted edits there).
+- [x] `CLAUDE.md`: update the RIM section for `fr3_haptic` (was deferred to Phase 2; `main` has uncommitted edits there).
 
 ### Phase 1 — FR3 plant adapter (`fr3_haptic/plant.py`)
 - [x] `FR3Plant` state side: `/fr3/osc/ee_state` + `/fr3/osc/task_wrench` paired by identical stamp into
@@ -87,7 +87,7 @@ method (so the server-side `K`, `D` cannot drift from what ZOH assumes), with de
 - [x] Measured (local DDS, isolated domain): rclpy `MultiThreadedExecutor` delivers ~14 Hz of a 1 kHz topic;
   `FR3Plant` now spins its own node on a `SingleThreadedExecutor` → 1000 Hz paired, gaps p99 1.1 ms.
 - [ ] Deadman (Inverse3 has no button; keyboard or foot pedal?).
-- [ ] `CLAUDE.md` RIM section → `fr3_haptic` (deferred: `main` has uncommitted edits there).
+- [x] `CLAUDE.md` RIM section → `fr3_haptic` (was deferred: `main` has uncommitted edits there).
 
 ### Phase 2b — haptic loop in its own process (done 2026-10-08)
 - [x] Measured on the robot: haptic thread at 644 Hz with robot-state logging, 850 Hz without
@@ -109,7 +109,7 @@ method (so the server-side `K`, `D` cannot drift from what ZOH assumes), with de
   20 ± 5 ms command at 100 Hz → sample age max 51 ms, delivery gap max 28 ms, no trip.
 - [ ] RIM model from the same controller tick as the sample (add `q`, `dq` to `ee_state`), so both carry
   the same delay draw (today: same distribution, independent draws).
-- [ ] 5G trace replay (`python/fr3_haptic/data/5G-data.csv`, round-trip latencies: halve per link).
+- [x] 5G trace replay (`--delay-trace 5g`; `python/fr3_haptic/data/5G-data.csv`, round-trip latencies: halve per link).
 
 ### Phase 3 — bring-up and system ID (hardware)
 0. Without `--force`: `ros2 topic hz /fr3/osc/ee_state`; the arm follows the handle; check the printed
