@@ -386,6 +386,40 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+class _SetupUndo:
+    """What a failed setup must undo. The run's own ``finally`` blocks take over once the setup
+    is done ([clear][_SetupUndo.clear]); until then an exception (or Ctrl-C) runs these.
+
+    Steps added with ``first`` run first, in the order added (the robot's freeze target); the
+    others run after, newest first. A step that raises is reported and the rest still run.
+    """
+
+    def __init__(self) -> None:
+        self._first: list = []
+        self._rest: list = []
+
+    def add(self, fn, *, first: bool = False) -> None:
+        (self._first if first else self._rest).append(fn)
+
+    def clear(self) -> None:
+        self._first.clear()
+        self._rest.clear()
+
+    def run(self) -> None:
+        for fn in [*self._first, *reversed(self._rest)]:
+            try:
+                fn()
+            except Exception as e:  # noqa: BLE001 - the remaining steps must still run
+                print(f"{TAG} WARNING: cleanup after a failed setup: {e!r}")
+        self.clear()
+
+
+def _release_mailboxes(boxes: list) -> None:
+    for box in boxes:
+        box.close()
+        box.unlink()
+
+
 class _NotStarted(Exception):
     """The operator skipped or quit at ``--start-prompt``: the run never started."""
 
@@ -641,6 +675,15 @@ def move_to_start(robot: Robot, position: list[float], speed: float) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     args = apply_yaml_config(build_parser(), argv)
+    undo = _SetupUndo()
+    try:
+        _run(args, undo)
+    except BaseException:
+        undo.run()  # nothing left to undo once the setup is done
+        raise
+
+
+def _run(args: argparse.Namespace, undo: _SetupUndo) -> None:
     axes, signs = args.axes
     signs = np.asarray(signs)
     basis, contact_axis = interface_basis(args.interface_axis)
@@ -652,6 +695,9 @@ def main(argv: list[str] | None = None) -> None:
     links_cfg = links_config(args)
     limits = absolute_limits(args.interface_min, args.interface_max, dim)
     script = script_config(args)  # checked before the robot moves
+    guide = Guide.from_args(args) if args.guide else None
+    if args.guide and guide is None:
+        raise SystemExit(f"{TAG} --guide needs --contact-surface")
 
     # -- robot and controller setup --------------------------------------------------------------
     # Without rclpy's signal handler: it shuts the context down on Ctrl-C, before the run's
@@ -659,6 +705,7 @@ def main(argv: list[str] | None = None) -> None:
     if not rclpy.ok():
         rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     robot = Robot(namespace=args.namespace)
+    undo.add(robot.shutdown)
     robot.wait_until_ready()
     if args.home:
         robot.home()
@@ -674,9 +721,11 @@ def main(argv: list[str] | None = None) -> None:
     # does) stalls rclpy's executors.
     gc.collect()
     gc.disable()
+    undo.add(gc.enable)
 
     plant_box = PlantMailbox(dim)  # plant samples for the haptic process, written by the callbacks
     boxes = [plant_box]
+    undo.add(lambda: _release_mailboxes(boxes))  # the list as it is then: later boxes too
     links = Links(links_cfg)  # simulated delays; a zero-delay link is bypassed
     plant = FR3Plant(
         robot,
@@ -690,7 +739,9 @@ def main(argv: list[str] | None = None) -> None:
         mailbox=links.plant_sink(plant_box),
         port=RobotPort(max_damping=args.tdpa_robot_max_damping) if args.method in TWO_PORT else None,
     )
+    undo.add(plant.close)
     links.start()  # delivers the delayed samples (and later targets); no thread without a delay
+    undo.add(links.stop)
     robot.controller_switcher_client.switch_controller(args.controller)
     params = ParametersClient(robot.node, target_node=args.controller)
     params.wait_until_ready()
@@ -704,6 +755,8 @@ def main(argv: list[str] | None = None) -> None:
     first = plant.wait_for_sample()
     hold = first.ee_pose
     plant.set_hold_pose(hold)
+    # Until here the controller holds the pose it was activated at; from here targets can be sent
+    undo.add(plant.freeze, first=True)
     plant.set_interface_limits(interface_limits(limits, first.x_i, args.interface_range))
 
     # -- interface point (proxy-rim: the model's) ------------------------------------------
@@ -845,6 +898,7 @@ def main(argv: list[str] | None = None) -> None:
     recorder = None
     if args.robot_log_hz > 0:
         recorder = RobotStateRecorder(plant.node, args.robot_log_hz, seconds=args.seconds + 10.0)
+        undo.add(recorder.close)
     live = None
     if telemetry is not None:
         live = LiveView(
@@ -860,22 +914,22 @@ def main(argv: list[str] | None = None) -> None:
             commands=loop.shared.commands,
         )
         live.start()
+        undo.add(live.stop)
         print(f"{TAG} live view: Foxglove → ws://localhost:{args.live_port}, {args.live_hz:g} Hz")
     guide_window = None
-    if args.guide:
-        guide = Guide.from_args(args)
-        if guide is None:
-            raise SystemExit(f"{TAG} --guide needs --contact-surface")
+    if guide is not None:
         if args.seconds < guide.duration_s:
             print(f"{TAG} WARNING: --seconds {args.seconds:g} ends the run before the guide ({guide.duration_s:.1f} s)")
         guide_window = GuideWindow(guide, haptic_state, frame.basis, args.method in PROXY_METHODS,
                                    f"{args.method}, {args.notes}" if args.notes else args.method)
         guide_window.start()
+        undo.add(guide_window.stop)
         print(f"{TAG} guide: {args.guide} ({guide.duration_s:.1f} s), window open")
     haptic = HapticProcess(spec)
     result = HapticResult(error="not started")
     t0, t0_wall = time.monotonic(), time.time()
     not_started = None
+    undo.clear()  # setup done: from here the finally blocks below do the cleanup
     try:
         if args.start_prompt:
             choice = operator_start(args.start_prompt)

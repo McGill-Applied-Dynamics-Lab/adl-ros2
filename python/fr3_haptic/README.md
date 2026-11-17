@@ -1,106 +1,114 @@
 # fr3_haptic
 
-RIM-based bilateral haptic teleoperation for the Franka Research 3.
+Haptic teleoperation of the real Franka Research 3 with a Haply Inverse3, built on
+`haptic_teleop` (adl-python). The Inverse3 drives the robot along an interface axis, and the
+force is rendered at the handle by one of several methods, with optional simulated delays on
+both links.
 
-Implements the DelayRIM algorithm from [*High-Fidelity Haptic Teleoperation in Robotics Simulation via Multi-Rate Reduced Interface Models*]() on real hardware. A 1 kHz inertial proxy (RIM) sits between the Haply Inverse3 haptic device and a 50 Hz OSC robot controller, resolving unilateral contacts locally at haptic rate without waiting for the control loop.
+The earlier RIM orchestrator (`fr3_haptic` command, `bench/`, its own logger) is on the
+`archive/legacy-ros-packages` branch.
 
-## Installation
+## Requirements
 
-The package lives in `python/fr3_haptic/` and is installed automatically as part of the pixi environment:
+- The `humble` pixi environment with the workspace built (`pixi run -e humble build`): the
+  package imports `arm_client`.
+- franka-server running with `osc_controller`.
+- Haply's Inlet service for the Inverse3 (not needed with `--device scripted`).
 
-```bash
-pixi install
-```
-
-It depends on [`pyrim`](../pyrim/) (also in this repo) and `arm_client` (ROS2, `src/arm_client/`).
+The package is installed in the pixi environment (editable), with `pyrim`, `haptic_teleop`,
+`experiment_logger` and `utilities` from the `external/adl-python` submodule.
 
 ## Running
 
-All commands require the `humble` pixi environment (ROS2 + arm_client):
+```bash
+# Defaults from the YAML; the command line overrides it
+pixi run -e humble fr3_teleop --conf python/fr3_haptic/configs/teleop.yaml
+
+# Another method, with the force rendered at the handle
+pixi run -e humble fr3_teleop --conf python/fr3_haptic/configs/teleop.yaml --method linear --force
+
+# Save the run (MCAP + metadata)
+pixi run -e humble fr3_teleop --conf python/fr3_haptic/configs/teleop.yaml --save
+
+# All flags
+pixi run -e humble fr3_teleop --help
+```
+
+**Forces are off unless `--force`.** Run without it first: the arm should follow the handle
+along the interface axis. The force then fades in over `--force-ramp-s`.
+
+Every key of [configs/teleop.yaml](configs/teleop.yaml) is a command-line flag (its `dest`
+name). Priority is command line, then YAML, then the flag's default.
+
+| Group | What it sets |
+|-------|--------------|
+| `method` | Rendering method (`zoh`, `linear`, `tdpa-zoh`, `tdpa-linear`, `proxy-rim`, `proxy-fixed-mass`), coupling stiffness `kv` and damping `dv`, `contact_surface` for the proxy methods |
+| `rates` | Haptic loop, robot → haptic updates, RIM model updates, haptic → robot commands |
+| `delays` | Simulated delay and jitter per link, or a recorded trace (`--delay-trace 5g` replays [data/5G-data.csv](data/5G-data.csv)) |
+| `interface` | Interface axes and the bounds on the commanded position |
+| `inverse3` | Device URI, axis mapping, workspace scale, force gain and clamp |
+| `safety` | Guards in the haptic loop, and the watchdog that freezes the robot when its samples go stale |
+| `script` | The scripted operator (`--device scripted`): a programmed leader instead of a hand |
+
+### Before a run on the robot
+
+1. For a proxy method, set `contact_surface` to the height of the physical surface on the
+   interface axis, in the robot base frame.
+2. Check the `axes` mapping of the Inverse3 without `--force`.
+3. Check the printed "felt" stiffness (`kv · scale · force_gain`) before enabling `--force`.
+
+## How it works
+
+The haptic loop (device, rendering method, guards, watchdog) runs in its own process
+(`haptic_teleop.HapticProcess`) that imports no ROS. This process runs the robot side, one
+loop per direction, and they exchange the latest values through shared memory.
+
+| Direction | What runs | Rate |
+|-----------|-----------|------|
+| Robot → haptic | `FR3Plant` callbacks publish the interface state (`x_i`, `v_i`, `λ`) from each controller tick | `--model-update-hz` |
+| Robot → haptic | `RimModelLoop` recomputes the dynamics model (`proxy-rim` only) | `--rim-update-hz` |
+| Haptic → robot | `CommandLoop` streams the targets to `osc_controller` | `--command-hz` |
+
+The coupling methods stream the leader state as the controller's target, with the
+interface-axis gains set to `kv`, `dv`. The proxy methods stream the proxy state and a
+feedforward force.
+
+If the setup fails (or is interrupted) before the run starts, the robot is sent a freeze
+target and everything the setup created is released. During the run, the haptic watchdog
+freezes the robot when plant samples are older than `--plant-max-age-ms`.
+
+## Modules
+
+| Module | Role |
+|--------|------|
+| [teleop.py](src/fr3_haptic/teleop.py) | `fr3_teleop` entry point: arguments, setup, run, logging. Its docstring is the reference |
+| [session.py](src/fr3_haptic/session.py) | `CommandLoop` and `RimModelLoop` |
+| [plant.py](src/fr3_haptic/plant.py) | The real FR3 as a `haptic_teleop` plant |
+| [port.py](src/fr3_haptic/port.py) | Two-port TDPA, robot end |
+| [links.py](src/fr3_haptic/links.py) | Simulated delays on the two links |
+| [scripted.py](src/fr3_haptic/scripted.py) | Programmed operator |
+| [guide.py](src/fr3_haptic/guide.py) | Operator guide window for hand-in-the-loop contact runs |
+| [live.py](src/fr3_haptic/live.py) | Live view in Foxglove (`ws://localhost:8766`, layout in [configs/foxglove_live_layout.json](configs/foxglove_live_layout.json)) |
+| [recorder.py](src/fr3_haptic/recorder.py) | Robot-side topics recorded during a run |
+| [adapters/model_estimator_adapter.py](src/fr3_haptic/adapters/model_estimator_adapter.py) | Pinocchio dynamics from the live robot state, as a `pyrim.DynModel` |
+| [plot_run.py](src/fr3_haptic/plot_run.py) | `fr3_plot`: figures and summary of a saved run |
+
+## Data
+
+`--save` writes `samples.mcap` and `metadata.json` to `<output-dir>/<run-name>/`
+(`data/fr3_haptic/run_<date>_<time>` by default). The metadata holds every argument, the
+controller's parameters read back after setup, the delays, and why the run stopped.
 
 ```bash
-# Dry run — no robot required, tests loops and logging
-pixi run -e humble fr3_haptic --dry-run
-
-# Real hardware with default config
-pixi run -e humble fr3_haptic
-
-# Override specific parameters on the command line
-pixi run -e humble fr3_haptic --axis z --rim-rate 1000 --control-rate 50
-
-# Load a custom config file
-pixi run -e humble fr3_haptic --config path/to/my_config.yaml
+pixi run -e humble fr3_plot                # latest run in the default output dir
+pixi run -e humble fr3_plot <run_dir> --figs tracking,torques --t0 2 --t1 8
+pixi run -e humble fr3_plot <run_dir> --save
 ```
 
-### Before the first hardware run
+Load a run in Python with `experiment_logger.load_streams`.
 
-1. **Set `contact_surface`** in `configs/fr3_haptic_default.yaml` to the z-coordinate of the physical table surface in the FR3 base frame. Measure this with the robot (e.g. jog the EE to the surface and read `robot.end_effector_pose.position[2]`).
-2. Ensure `osc_pd_controller` is running on franka-server.
-3. Connect the Haply Inverse3 and confirm the `uri` in the config matches.
-4. Do a `--dry-run` first to confirm logging and I3 are working before connecting the arm.
-5. **Verify feedforward sign**: if the robot moves *away* from the surface on contact instead of pressing into it, negate `interface_force_1d` in `orchestrator.py:_send_osc_command`.
+## Tests
 
-## Key files
-
+```bash
+pixi run -e humble test-py
 ```
-python/fr3_haptic/
-├── src/fr3_haptic/
-│   ├── orchestrator.py              # Top-level coordinator — owns all threads
-│   ├── config.py                    # All configuration dataclasses + YAML loader
-│   ├── main.py                      # CLI entrypoint (argparse → orchestrator)
-│   ├── monitoring.py                # Per-loop rate monitor
-│   ├── filters.py                   # Low-pass filter for joint state smoothing
-│   ├── configs/
-│   │   └── fr3_haptic_default.yaml  # Default parameters (copy and edit for each setup)
-│   └── adapters/
-│       ├── model_estimator_adapter.py    # Pinocchio dynamics at 50 Hz → DynModel
-│       ├── teleop_interface_adapter.py   # Maps Inverse3 3D position → 1D interface axis
-│       └── experiment_logger_adapter.py  # MCAP file sink + live Foxglove sink
-└── tests/
-    ├── test_rim_compute.py    # RIMCalculator shape checks (via pyrim)
-    └── test_config_loader.py  # Verifies YAML loading against bundled defaults
-```
-
-## Three-loop architecture
-
-| Loop | Rate | Thread | Responsibility |
-|------|------|--------|----------------|
-| Haptic | 1 kHz | `_haptic_loop` | Read Inverse3 position/velocity → `delay_rim.add_leader_state()`; send interface force to device |
-| RIM | 1 kHz | `_rim_loop` | `delay_rim.step()` — semi-implicit Euler integration with LCP contact projection |
-| Control | 50 Hz | `_control_loop` | Pinocchio dynamics → `rim_calc.compute()` → `delay_rim.update_rim()`; publish `target_pose` + `target_wrench` to `osc_pd_controller` |
-
-The RIM math (`RIMCalculator`, `DelayRIM`) lives in the standalone [`pyrim`](../pyrim/) package.
-
-## Configuration
-
-Copy `configs/fr3_haptic_default.yaml` and edit for your setup. Key parameters:
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `interface.axis` | `z` | Interface axis in robot base frame (`x`, `y`, or `z`) |
-| `interface.contact_surface` | `0.0` | **Must be set.** Z-coordinate of the physical surface (m) |
-| `interface.stiffness` | `1000.0` | Virtual coupling stiffness Ki (N/m) |
-| `interface.damping` | `90.0` | Virtual coupling damping Di (Ns/m) |
-| `interface.force_cap` | `12.0` | Maximum force rendered to Inverse3 (N) |
-| `inverse3.uri` | `ws://localhost:10001` | Haply websocket URI |
-| `inverse3.enable_force_feedback` | `false` | Enable haptic force rendering |
-| `inverse3.i3_origin` | `[0, -0.17, 0.16]` | Inverse3 base position in robot frame (m) |
-| `robot.controller_name` | `osc_pd_controller` | Must match the active controller on franka-server |
-| `logging.file_sink.output_dir` | `/home/athena/csirois/data/franka/rim` | Where MCAP runs are saved |
-
-## Data logging
-
-Each run writes an MCAP file to `output_dir/<run_name>/samples.mcap`. Open it in [Foxglove Studio](https://foxglove.dev) for visualization. A live Foxglove sink also streams to `ws://<host>:8765` during the run.
-
-Logged streams:
-
-| Stream | Rate | Contents |
-|--------|------|----------|
-| `haptic` | 1 kHz | leader position/velocity, force command, deadman state |
-| `rim` | 1 kHz | RIM proxy position and velocity |
-| `control` | 50 Hz | RIM state, interface force, model timestamp |
-| `robot/joint_states` | 50 Hz | q, dq, tau |
-| `robot/end_effector/pose` | 50 Hz | EE position and orientation |
-| `robot/end_effector/velocity` | 50 Hz | linear and angular twist |
-| `robot/end_effector/force` | 50 Hz | external wrench |
-| `metrics` | 0.2 Hz | Measured Hz, mean/p95 loop period per thread |

@@ -69,7 +69,7 @@ Plain Python packages (no `package.xml`), installed into the pixi env as editabl
 
 In `python/`:
 
-- **fr3_haptic** — haptic teleoperation of the real FR3; imports `arm_client`/`rclpy`, so it needs the colcon overlay sourced. Entry points: `fr3_teleop` (current, built on `haptic_teleop`), `fr3_haptic` (legacy RIM orchestrator), `fr3_plot`
+- **fr3_haptic** — haptic teleoperation of the real FR3; imports `arm_client`/`rclpy`, so it needs the colcon overlay sourced. Entry points: `fr3_teleop` (run), `fr3_plot` (figures of a saved run)
 
 In the `external/adl-python` git submodule (`packages/`), shared with other repos — change them there, not here:
 
@@ -124,47 +124,48 @@ Controller switching is explicit via controller_manager services. `Robot.home()`
 
 Do not assume synchronized sample counts between pose and joint streams. Always use explicit per-stream timestamps when computing derivatives, delays, or tracking error.
 
-## RIM Haptic Teleoperation (`fr3_haptic` + `pyrim`)
+## Haptic Teleoperation (`fr3_haptic`)
 
-### What it does
-This section describes the legacy RIM orchestrator (`fr3_haptic` command, [orchestrator.py](python/fr3_haptic/src/fr3_haptic/orchestrator.py)). The rim-delay experiments use `fr3_teleop` ([teleop.py](python/fr3_haptic/src/fr3_haptic/teleop.py)) instead, which runs the haptic loop in a separate ROS-free process; its module docstring is the reference.
+Bilateral haptic teleoperation of the real FR3 with a Haply Inverse3, built on `haptic_teleop` and `pyrim` (adl-python). See [python/fr3_haptic/README.md](python/fr3_haptic/README.md); the docstring of [teleop.py](python/fr3_haptic/src/fr3_haptic/teleop.py) is the reference.
 
-Implements real-time bilateral haptic teleoperation on the real FR3 via a Reduced Interface Model (RIM). The RIM acts as a physically consistent 1 kHz inertial proxy between the Haply Inverse3 haptic device and the 50 Hz robot controller, resolving unilateral contacts (e.g., table) locally at haptic rate without waiting for the control loop.
+```bash
+pixi run -e humble fr3_teleop --conf python/fr3_haptic/configs/teleop.yaml [--method ...] [--force] [--save]
+```
 
-### Three-loop architecture
-| Loop | Rate | Thread | Responsibility |
-|------|------|--------|---------------|
-| Haptic | 1 kHz | `_haptic_loop` | Read Inverse3 → `rim.add_leader_state()` → `rim.step()` (semi-implicit Euler + contact projection); send interface force (or measured robot force) to device |
-| RIM | 1 kHz | `_rim_loop` | Logs RIM proxy state and interface force (integration happens in the haptic loop) |
-| Control | 50 Hz | `_control_loop` | Pinocchio dynamics → `rim.update(model)` (`RIMCalculator` + integrator refresh); publish `target_pose` + `target_wrench` to `osc_pd_controller` |
+### Architecture
+The haptic loop (device, rendering method, guards, watchdog) runs in its own ROS-free process (`haptic_teleop.HapticProcess`, 1 kHz). The `fr3_teleop` process runs the robot side, and the two exchange the latest values through shared-memory mailboxes.
 
-`rim` is a `pyrim.RIM` facade owning an `InterfaceFrame` (geometry: `project`/`lift`/`compose`), a `RIMCalculator`, and a thread-safe `RIMIntegrator`.
+| Direction | What runs | Rate |
+|-----------|-----------|------|
+| Robot → haptic | `FR3Plant` callbacks publish the interface state from each `osc_controller` tick | `--model-update-hz` |
+| Robot → haptic | `RimModelLoop` recomputes the dynamics model (`proxy-rim` only) | `--rim-update-hz` |
+| Haptic → robot | `CommandLoop` streams targets to `osc_controller` | `--command-hz` |
+
+- Coupling methods (`zoh`, `linear`, `tdpa-zoh`, `tdpa-linear`): the leader state is the controller's target, and the controller's interface-axis gains are set to the coupling `kv`, `dv`.
+- Proxy methods (`proxy-rim`, `proxy-fixed-mass`): the proxy runs in the haptic process and is streamed as the target with a feedforward force (`-force`, clamped at `--feedforward-cap`).
 
 ### Key files
 | File | Role |
 |------|------|
-| [python/fr3_haptic/src/fr3_haptic/orchestrator.py](python/fr3_haptic/src/fr3_haptic/orchestrator.py) | Top-level multi-rate coordinator; owns all threads |
-| [external/adl-python/packages/pyrim/src/pyrim/core/rim.py](external/adl-python/packages/pyrim/src/pyrim/core/rim.py) | `RIM` facade tying frame, calculator and integrator together |
-| [external/adl-python/packages/pyrim/src/pyrim/core/integrator.py](external/adl-python/packages/pyrim/src/pyrim/core/integrator.py) | `RIMIntegrator` — thread-safe RIM integrator with unilateral contact projection |
-| [external/adl-python/packages/pyrim/src/pyrim/core/calculator.py](external/adl-python/packages/pyrim/src/pyrim/core/calculator.py) | `RIMCalculator` — computes `M_eff`, `z_i`, `f_eff` from `DynModel` |
-| [python/fr3_haptic/src/fr3_haptic/adapters/model_estimator_adapter.py](python/fr3_haptic/src/fr3_haptic/adapters/model_estimator_adapter.py) | Pinocchio-based dynamics; produces `DynModel` from live robot state |
-| [python/fr3_haptic/src/fr3_haptic/adapters/teleop_interface_adapter.py](python/fr3_haptic/src/fr3_haptic/adapters/teleop_interface_adapter.py) | Extracts the interface axis from the 3D Inverse3 device; applies force cap and scale |
-| [python/fr3_haptic/configs/fr3_haptic_default.yaml](python/fr3_haptic/configs/fr3_haptic_default.yaml) | All tunable parameters: rates, interface stiffness/damping, contact surface, Inverse3 origin |
+| [python/fr3_haptic/src/fr3_haptic/teleop.py](python/fr3_haptic/src/fr3_haptic/teleop.py) | Entry point: arguments, setup, run, logging |
+| [python/fr3_haptic/src/fr3_haptic/session.py](python/fr3_haptic/src/fr3_haptic/session.py) | `CommandLoop`, `RimModelLoop` |
+| [python/fr3_haptic/src/fr3_haptic/plant.py](python/fr3_haptic/src/fr3_haptic/plant.py) | The real FR3 as a `haptic_teleop` plant; `freeze()` holds the robot |
+| [python/fr3_haptic/src/fr3_haptic/links.py](python/fr3_haptic/src/fr3_haptic/links.py) | Simulated delays per link, 5G trace replay |
+| [python/fr3_haptic/src/fr3_haptic/adapters/model_estimator_adapter.py](python/fr3_haptic/src/fr3_haptic/adapters/model_estimator_adapter.py) | Pinocchio dynamics; produces `DynModel` from live robot state |
+| [python/fr3_haptic/configs/teleop.yaml](python/fr3_haptic/configs/teleop.yaml) | Defaults; every key is a CLI flag's `dest` |
+| [external/adl-python/packages/pyrim/src/pyrim/core/](external/adl-python/packages/pyrim/src/pyrim/core/) | `RIM`, `RIMCalculator`, `RIMIntegrator`, `InterfaceFrame`, `DynModel` |
 
-### Robot command pattern (OSC)
-The control loop sends two continuous commands via `Robot`:
-- `robot.set_target(position=...)` — RIM proxy position along interface axis; home position on the other two axes
-- `robot.set_target_wrench(force=...)` — feedforward coupling force `−λi` along interface axis (paper eq. 20)
-
-`osc_pd_controller` on franka-server subscribes to `target_pose` and `target_wrench` and applies `τ = J^T(Fcmd − λi)`.
-
-### Sign convention for feedforward
-`rim.get_interface_force()` returns `K*(x_rim − x_leader) + D*(v_rim − v_leader)`. The control loop currently sends `feedforward = rim.lift(-interface_force)` (see `_control_loop` in the orchestrator). If the robot moves away from the surface on contact instead of pressing in, the sign is wrong.
+### Safety-relevant ordering in `fr3_teleop`
+- Arguments are checked before the robot moves.
+- Target streaming is enabled before the controller switch, so no stale target reaches the new controller.
+- Forces are off unless `--force`.
+- A setup that fails or is interrupted sends a freeze target and releases what it created (`_SetupUndo`); during the run, the `finally` blocks do.
+- The haptic watchdog freezes the robot when plant samples go stale (`--plant-max-age-ms`).
 
 ### Key tuning parameters
-- `contact_surface` in the YAML: z-coordinate of the physical surface in the robot base frame — must be set correctly for each experimental setup
-- `stiffness` / `damping` (Ki=1000, Di=90): virtual coupling between haptic device and RIM proxy
-- `force_cap`: maximum force rendered to the Inverse3 device (default 12 N)
+- `contact_surface`: height of the physical surface on the interface axis, robot base frame; must be set for each setup (proxy methods).
+- `kv` / `dv`: coupling stiffness and damping.
+- `force_gain`, `max_i3_force`: force scale and clamp at the handle.
 
 ## Development Conventions
 
