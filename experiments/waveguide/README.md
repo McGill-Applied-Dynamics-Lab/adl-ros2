@@ -88,14 +88,26 @@ To check the link and the detection alone (the BLE counterpart of `sensor.py`: c
 `wg_teleop.py` still reads the raw frames over USB serial (TEENSY_FIRMWARE) and detects the holes on the computer.
 
 ### Demo 2 - Gripper (`wg_gripper_demo.py`)
-The waveguide is on the Franka Hand fingers: grasp an egg at `EGG_POSITION` (hard-coded), close until a hole is
-covered, then squeeze by a set distance or until the amplitude rose by a set amount. The gripper closes with a
-non-blocking action, cancelled (the gripper stops) as soon as the waveguide shows the stop condition.
+The waveguide runs along the Franka Hand fingers (holes 1-10 and 20-29 on the inner faces, 11-19 across the
+fingertips). Unlike the other demos it uses **pywg** (submodule `external/WAVEGUIDE_HOLES_PROJECT`, branch `pywg`)
+and the **TEENSY_BLUETOOTH_V2** firmware over the Teensy's **USB** port (`touch.PywgTouchSource`): the Teensy fits
+every hole's amplitude on board (nonneg, 1 = a calibration press) and sends it with the raw frame of each cycle.
+The default calibration is the submodule's `sensors/calibration/gripper_18-23_19-11-2026.npz`.
+
+The sequence: (1) gripper closed, step down over the cube until a fingertip hole is covered (the cube top), (2)
+up and open, (3) grasp the cube at each position of `GRASPS` (depths, 45 deg on the edges, a lateral offset),
+`REPETITIONS` rounds: close until a face hole is covered, squeeze 1 mm, hold, open. The analysis is done afterwards
+from the recording (on by default, `~/data/waveguide/gripper/<date-time>/`, streams in `recording.GripperRecorder`:
+every raw frame, every map, each background, the arm and gripper state at 50 Hz, events and one row per grasp).
+
+Set `CUBE_XY`, `CUBE_SIZE` and `CUBE_TOP_GUESS` at the top of the script first. After cloning (or in a new
+worktree): `git submodule update --init --recursive` and `pixi install`.
 
 ```bash
-    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py                                    # squeeze 1 mm after contact
-    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --squeeze-mm 2
-    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --mode amplitude --amplitude-rise 50
+    pixi run -e wg python experiments/waveguide/touch.py --input pywg                     # check the sensor (USB)
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --surface-only         # find the cube top only
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --notes "cube 40 mm, take 1"
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --repetitions 1 --grasps center_d15 edges_d15
 ```
 
 ### Demo 3 - Robot body (`wg_body_demo.py`)

@@ -1,7 +1,7 @@
-"""Data recording of the waveguide runs (`--record`), with the lab's `experiment_logger`.
+r"""Data recording of the waveguide runs (`--record`), with the lab's `experiment_logger`.
 
 A run is a folder `~/data/waveguide/<kind>/<YYYYmmdd-HHMMSS>/` (kind: "teleop" for `wg_teleop.py`, "sensor"
-for `sensor.py`, "body" for `wg_body_demo.py`) with `samples.mcap` (Foxglove-openable; `experiment_logger.load_streams(run_dir)` gives one
+for `sensor.py`, "body" for `wg_body_demo.py`, "gripper" for `wg_gripper_demo.py`, streams in `GripperRecorder`) with `samples.mcap` (Foxglove-openable; `experiment_logger.load_streams(run_dir)` gives one
 DataFrame per stream), `metadata.json` (git provenance, configs, notes) and a copy of every calibration used.
 The loader spreads lists over numbered columns (`frame_0` ... `frame_1499`, `position_0..2`, `pressed_0`, ...; a
 1-element list is a single column): `df.filter(regex=r"^frame_\d+$").to_numpy()` gives the frames.
@@ -318,3 +318,138 @@ class BodyRecorder:
     def event(self, state: str, message: str) -> None:
         t = time.monotonic()
         self.logger.log_sample("robot/event", {"t_mono": t, "state": state, "message": message}, wall_time(t))
+
+
+GRIPPER_STATE_FIELDS = (
+    "position",
+    "orientation",
+    "target_position",
+    "target_orientation",
+    "q",
+    "dq",
+    "tau",
+    "tau_ext",
+    "force",
+    "torque",
+    "gripper_width",
+    "gripper_joints",
+)
+
+
+class GripperRecorder:
+    """Records the gripper demo (`wg_gripper_demo.py`, kind "gripper"): everything needed to process it afterwards.
+
+    It is the `touch.PywgListener` of the waveguide (sensor streams, from the reader thread) and samples the arm and
+    the gripper from its own thread at `rate_hz`. Streams (all with `t_mono`, CLOCK_MONOTONIC [s]):
+    - `sensor/calibration`: the calibration uploaded: `file` (its copy in the run folder), `source`, `hole_ids`,
+      `hole_cm`, `threshold` (covered above; None: pywg.NONNEG_THRESHOLD), `phase_deg` (None: pywg's), `average`
+    - `sensor/raw_frame`: every raw cycle the Teensy sends over USB: `index` (count from 0), `frame` (1500 ADC
+      values). `t_mono` is when it was received
+    - `sensor/map`: every nonneg result: `sequence`, `time_ms` (Teensy clock), `detected`, `explained`,
+      `amplitudes` (one per hole of `hole_ids`, 1 = calibration press), `saturated`, `covered` (hole ids above the
+      threshold) and `raw_index`, the index of its raw frame (the Teensy sends a cycle's frame just before its map;
+      with `average` > 1, the last frame of the averaged ones)
+    - `sensor/background`: each background recorded on the Teensy: `reason`, `cycles`, `frame` (the Teensy's
+      background, ADC; None if not read back). The maps after it use it; no map is sent while it records
+    - `robot/state`: `position`, `orientation` (xyzw) of the end-effector, `target_position`, `target_orientation`,
+      `q`, `dq`, `tau`, `tau_ext`, `force`, `torque` (estimated external wrench, base frame), `gripper_width` [m],
+      `gripper_joints` [m]; None where not available
+    - `robot/event`: each step of the sequence: `phase`, `message`, `data` (JSON: the step's numbers)
+    - `grasp/trial`: one per grasp, once done: see `wg_gripper_demo.Trial`
+    """
+
+    def __init__(self, logger, run_dir: Path, rate_hz: float = STATE_RATE_HZ):
+        self.logger, self.run_dir, self._period = logger, Path(run_dir), 1.0 / rate_hz
+        self._state: Callable[[], dict] | None = None
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="waveguide_record_gripper", daemon=True)
+
+    def _log(self, stream: str, t_mono: float, values: dict) -> None:
+        self.logger.log_sample(stream, {"t_mono": t_mono, **values}, wall_time(t_mono))
+
+    # --- touch.PywgListener ---
+    def calibration(self, cfg, cal: dict) -> None:
+        source = Path(cfg.calibration_path)
+        copy = self.run_dir / f"calibration_1{source.suffix}"
+        shutil.copy2(source, copy)
+        self._log(
+            "sensor/calibration",
+            time.monotonic(),
+            {
+                "file": copy.name,
+                "source": str(source),
+                "hole_ids": np.asarray(cal["hole_ids"]).astype(int).tolist(),
+                "hole_cm": np.asarray(cal["hole_cm"], dtype=float),
+                "threshold": _number(cfg.threshold),
+                "phase_deg": _number(cfg.phase_deg),
+                "average": int(cfg.average),
+            },
+        )
+
+    def raw_frame(self, t_mono: float, index: int, samples) -> None:
+        self._log("sensor/raw_frame", t_mono, {"index": int(index), "frame": np.asarray(samples, dtype=np.int64)})
+
+    def map(self, t_mono: float, packet: dict, raw_index: int | None, covered: list[int]) -> None:
+        self._log(
+            "sensor/map",
+            t_mono,
+            {
+                "sequence": int(packet["sequence"]),
+                "time_ms": int(packet["time_ms"]),
+                "detected": bool(packet["detected"]),
+                "explained": float(packet["explained"]),
+                "amplitudes": np.asarray(packet["amplitudes"], dtype=float),
+                "saturated": np.asarray(packet["saturated"]).astype(int),
+                "covered": [int(i) for i in covered],
+                "raw_index": raw_index,
+            },
+        )
+
+    def background(self, t_mono: float, reason: str, cycles: int, samples) -> None:
+        frame = None if samples is None else np.asarray(samples, dtype=float)
+        self._log("sensor/background", t_mono, {"reason": reason, "cycles": int(cycles), "frame": frame})
+
+    # --- Demo ---
+    def event(self, phase: str, message: str, **data) -> None:
+        self._log(
+            "robot/event", time.monotonic(), {"phase": phase, "message": message, "data": json.dumps(data, default=_jsonable)}
+        )
+
+    def trial(self, values: dict) -> None:
+        self._log("grasp/trial", time.monotonic(), {k: _jsonable(v) for k, v in values.items()})
+
+    # --- Arm and gripper state ---
+    def start_state(self, state: Callable[[], dict]) -> None:
+        """Samples `state()` (the `GRIPPER_STATE_FIELDS`; missing ones are None) at `rate_hz` until `stop()`."""
+        self._state = state
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+    def _run(self) -> None:
+        t_next = time.monotonic()
+        while not self._stop.is_set():
+            t_next += self._period
+            self._stop.wait(max(0.0, t_next - time.monotonic()))
+            t = time.monotonic()
+            try:
+                state = self._state()
+            except Exception:  # Not ready (no state yet): skip this sample
+                continue
+            self._log("robot/state", t, {k: _jsonable(state.get(k)) for k in GRIPPER_STATE_FIELDS})
+
+
+def _jsonable(value):
+    """numpy scalars and arrays, tuples and sets as Python numbers and lists (for the logger and json.dumps)."""
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, (set, frozenset)):
+        return sorted(_jsonable(v) for v in value)
+    if isinstance(value, (tuple, list)):
+        return [_jsonable(v) for v in value]
+    return value

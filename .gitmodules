@@ -2,3 +2,7 @@
 	path = external/adl-python
 	url = git@github.com:Applied-Dynamics-Lab/adl-python.git
 	branch = dev
+[submodule "external/WAVEGUIDE_HOLES_PROJECT"]
+	path = external/WAVEGUIDE_HOLES_PROJECT
+	url = git@github.com:macrobotics-lab/WAVEGUIDE_HOLES_PROJECT.git
+	branch = pywg

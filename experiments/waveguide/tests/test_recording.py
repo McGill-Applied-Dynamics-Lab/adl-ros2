@@ -179,3 +179,42 @@ def test_body_demo_run_is_recorded_and_plotted(tmp_path, monkeypatch):
     assert (logger.run_dir / "calibration_1.npz").exists()
     fig = plot_run.plot_run(run, title="body")
     assert len(fig.axes) == 3
+
+
+def test_gripper_recorder(logger, tmp_path):
+    from types import SimpleNamespace
+
+    cal_path = tmp_path / "cal.npz"
+    np.savez(cal_path, hole_ids=np.arange(1, 30), hole_cm=np.linspace(20.0, 38.0, 29))
+    recorder = recording.GripperRecorder(logger, tmp_path, rate_hz=200.0)
+    cfg = SimpleNamespace(calibration_path=cal_path, threshold=None, phase_deg=30.0, average=1)
+    recorder.calibration(cfg, dict(np.load(cal_path)))
+    for i in range(3):
+        recorder.raw_frame(time.monotonic(), i, np.full(1500, 2000 + i, dtype=np.uint16))
+        amplitudes = np.zeros(29)
+        amplitudes[13] = 1.1
+        packet = dict(
+            sequence=i, time_ms=50 * i, detected=True, explained=0.8, amplitudes=amplitudes, saturated=amplitudes >= 2.55
+        )
+        recorder.map(time.monotonic(), packet, i, [14])
+    recorder.background(time.monotonic(), "start", 10, np.full(1500, 2000.0))
+    recorder.background(time.monotonic(), "lost", 10, None)
+    recorder.event("contact", "Contact", width=np.float64(0.04), holes=[5, 25])
+    recorder.trial(dict(index=0, name="center", position=np.array([0.4, 0.0, 0.1]), contact_holes=[5, 25], status="ok"))
+    recorder.start_state(lambda: {"position": np.array([0.4, 0.0, 0.1]), "gripper_width": 0.04})
+    time.sleep(0.05)
+    recorder.stop()
+
+    streams = logger.to_dataframes()
+    assert (tmp_path / "calibration_1.npz").exists()
+    assert streams["sensor/calibration"]["file"].iloc[0] == "calibration_1.npz"
+    raw = streams["sensor/raw_frame"]
+    assert len(raw) == 3 and raw.filter(regex=r"^frame_\d+$").shape[1] == 1500
+    maps = streams["sensor/map"]
+    assert len(maps) == 3 and maps["amplitudes_13"].iloc[0] == pytest.approx(1.1)
+    assert list(maps["raw_index"]) == [0, 1, 2]
+    assert list(streams["sensor/background"]["reason"]) == ["start", "lost"]
+    assert json.loads(streams["robot/event"]["data"].iloc[0]) == {"width": 0.04, "holes": [5, 25]}
+    assert streams["grasp/trial"]["name"].iloc[0] == "center"
+    state = streams["robot/state"]
+    assert len(state) >= 2 and state["gripper_width"].iloc[0] == pytest.approx(0.04)

@@ -1,79 +1,248 @@
-"""Waveguide Demo 2 - Gripper: grasp an egg
+"""Waveguide Demo 2 - Gripper: feel a cube
 
-The waveguide is mounted on the fingers of the Franka Hand. The demo:
-1. Moves above the egg, then down to it (hard-coded pose, `EGG_POSITION`)
-2. Closes fast to `GripperDemoConfig.fast_close_width` (the egg is not touched yet)
-3. Closes slowly until contact: a hole is covered
-4. Squeezes, by one of (`--mode`):
-    - `squeeze`: closing `--squeeze-mm` more after the contact
-    - `amplitude`: closing until the amplitude rose by `--amplitude-rise` from the contact, at most
-      `GripperDemoConfig.max_squeeze_mm`
-5. Lifts the egg, holds it, puts it down, releases it and goes back home
+The waveguide runs along the fingers of the Franka Hand: holes 1-10 on one finger's inner face, 11-19 across the
+fingertips (the bottom), 20-29 on the other finger's inner face. The Teensy (TEENSY_BLUETOOTH_V2 firmware) fits every
+hole's amplitude on board (nonneg, 1 = a calibration press) and sends it over USB with the raw frame of each cycle
+(`touch.PywgTouchSource`). The sequence:
+1. Surface: with the gripper closed, above the cube, the arm steps down until a bottom hole (`BOTTOM_HOLES`) is
+   covered: that end-effector height is the cube top
+2. Stops there, goes up `GripperDemoConfig.clearance` and opens the gripper
+3. Grasps the cube at each position of `GRASPS` (`REPETITIONS` rounds): above it, background, down to `depth` below
+   the top, fast close to just wider than the cube, slow close until a hole is covered, squeeze `squeeze_mm`, hold,
+   open, up. A failed grasp (no contact, a finger landing on the cube) is recorded and skipped
+4. Home
 
-Closing never blocks: the gripper moves towards the target width with a non-blocking action, which is
-cancelled (the gripper stops where it is) as soon as the waveguide shows the stop condition. The Teensy
-detects the holes on board and sends a result every cycle (~20/s, + the BLE latency), and the
-franka_gripper server checks for cancel requests at its `feedback_publish_rate` (30 Hz): the gripper stops
-within ~100 ms of the contact, about 0.5 mm at the default contact speed.
+The shape is analysed afterwards: `--record` (on by default) saves everything, see `recording.GripperRecorder`
+(`~/data/waveguide/gripper/<date-time>/`, `plot_run.py` / `experiment_logger.load_streams` to read it).
 
-The Teensy (TEENSY_BLUETOOTH firmware) is reached over BLE by default (`--link serial` for a serial port), see
-`touch.TeensyConfig`. Its calibration is uploaded on the first run after a power cycle (about a minute over BLE).
+Arm motions use fr3_pose_controller, one goal at a time (it ignores a new goal during a move, and moves last at
+least 0.5 s): the surface search steps down `search_step` per goal and checks the waveguide during each step, so
+it stops at most one step (1 mm) past the contact. The cube top found this way also absorbs the finger length.
 
-    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py                       # squeeze 1 mm after the contact
-    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --squeeze-mm 2
-    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --mode amplitude --amplitude-rise 50
-    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --sensor-calibration calibration/gripper.npz --upload
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --notes "cube 40 mm, take 1"
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --repetitions 1 --grasps center_d15 edges_d15
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --surface-only     # step 1-2 only
+    pixi run -e wg python experiments/waveguide/touch.py --input pywg                 # check the sensor first
 """
 
 import argparse
+import json
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 import numpy as np
-from arm_client.gripper.franka_hand import Gripper
-from arm_client.robot import Pose, Robot
-from touch import TeensyTouchSource, TouchFrame, TouchSource, add_teensy_args, teensy_config
+from scipy.spatial.transform import Rotation
+from touch import PywgTouchSource, TouchFrame, TouchSource, add_pywg_args, pywg_config
 
-# --- Update as desired
-EGG_POSITION = np.array([0.45, 0.0, 0.05])  # m, base frame: end-effector (TCP) position to grasp the egg. TODO: measure
+# --- Update for the set-up
+CUBE_XY = np.array([0.45, 0.0])  # m, base frame: the cube's centre. TODO: measure
+CUBE_SIZE = 0.040  # m, side of the cube (faces aligned with the fingers at yaw 0). TODO: measure
+# m, end-effector z expected when the closed fingertips touch the cube top: the surface search starts
+# `search_above` above it and gives up `search_below` under it. TODO: measure (jog down to the cube)
+CUBE_TOP_GUESS = 0.10
+REPETITIONS = 3  # Rounds over GRASPS
+
+BOTTOM_HOLES = frozenset(range(11, 20))  # On the fingertips: the surface contact
+FACE_HOLES = frozenset(range(1, 11)) | frozenset(range(20, 30))  # On the inner faces of the fingers
+MIN_Z = 0.05  # m, fr3_pose_controller workspace.min z (configs/controllers/fr3_pose/default.yaml): goals are clipped
+
+
+@dataclass(frozen=True)
+class Grasp:
+    """A grasp position, relative to the cube top found in step 1."""
+
+    name: str
+    depth: float  # m, fingertips below the cube top
+    yaw_deg: float = 0.0  # Hand rotation about the base z from the start orientation (0: fingers on two faces)
+    lateral: float = 0.0  # m, offset from the cube's centre along the hand x (across the fingers' width)
+
+
+GRASPS = (
+    # The cube's top edge at different heights along the finger faces
+    Grasp("center_d5", depth=0.005),
+    Grasp("center_d15", depth=0.015),
+    Grasp("center_d25", depth=0.025),
+    # Fingers on two vertical edges of the cube: line contacts
+    Grasp("edges_d15", depth=0.015, yaw_deg=45.0),
+    # Half the finger width past the cube: a vertical face edge across each finger
+    Grasp("lateral_d15", depth=0.015, lateral=CUBE_SIZE / 2),
+)
 
 
 @dataclass(frozen=True)
 class GripperDemoConfig:
-    approach_height: float = 0.10  # m, above the egg before going down to it
-    lift_height: float = 0.05  # m
-    hold_s: float = 2.0  # Time the egg is held up
-    move_speed: float = 0.05  # m/s, arm motions
+    move_speed: float = 0.05  # m/s, arm moves (fr3_pose_controller motion.max_linear_velocity)
+    max_angular_speed: float = 1.0  # rad/s, motion.max_angular_velocity in configs/controllers/fr3_pose/default.yaml
+    min_move_s: float = 0.5  # fr3_pose_controller stretches shorter moves to this
+    settle_s: float = 0.3  # After each move, before the next step
 
-    open_width: float = 0.08  # m
-    fast_close_width: float = 0.055  # m, closed to at `fast_speed` before looking for the contact (> egg width)
+    clearance: float = 0.03  # m, above the cube top when moving between grasps
+    search_above: float = 0.03  # m, the surface search starts this far above CUBE_TOP_GUESS
+    search_below: float = 0.03  # m, and fails this far below it
+    search_step: float = 0.001  # m, per goal of the surface search
+    grasp_approach: float = 0.005  # m, above the cube top: the grasp descent steps down from there, watching the
+    grasp_step: float = 0.003  # bottom holes (a finger landing on the cube), this much per goal [m]
+
+    closed_width: float = 0.0  # m, the gripper for the surface search (clipped to the gripper's minimum)
+    open_width: float = 0.08  # m (clipped to the gripper's maximum)
+    fast_margin: float = 0.008  # m, fast close to the cube width + this
     fast_speed: float = 0.05  # m/s
     contact_speed: float = 0.005  # m/s, closing until the contact
-    squeeze_speed: float = 0.002  # m/s, closing after the contact
-    min_width: float = 0.01  # m, never closes further: the contact search fails there (no egg?)
-    max_squeeze_mm: float = 5.0  # Closing after the contact is limited to this, in both modes
+    contact_overtravel: float = 0.010  # m, no contact this far under the cube width: the grasp fails
+    squeeze_mm: float = 1.0  # Closing after the contact
+    squeeze_speed: float = 0.002  # m/s
+    hold_s: float = 2.0  # Squeezed
 
-    poll_s: float = 0.002  # Period of the waveguide checks while closing
+    poll_s: float = 0.002  # Period of the waveguide checks while closing or stepping
+    step_margin_s: float = 0.05  # After each surface search step, before its next goal (a goal during a move is lost)
+    max_frame_age_s: float = 0.5  # Older waveguide data stops the demo (the stream died): never move blind
     close_timeout_s: float = 20.0
     # The gripper width is published at 15 Hz (franka_gripper state_publish_rate): wait for a fresh one
     width_settle_s: float = 0.15
+    background_each_grasp: bool = True  # Record the background again above each grasp (gripper open, in the air)
 
 
 CFG = GripperDemoConfig()
 
 
-class EggGrasp:
-    def __init__(self, robot: Robot, gripper: Gripper, touch: TouchSource, cfg: GripperDemoConfig = CFG):
+# --- Geometry
+def grasp_orientation(start: Rotation, yaw_deg: float) -> Rotation:
+    """The hand orientation: `start` turned by `yaw_deg` about the base z."""
+    return Rotation.from_euler("z", yaw_deg, degrees=True) * start
+
+
+def grasp_position(cube_xy, top_z: float, grasp: Grasp, start: Rotation) -> np.ndarray:
+    """End-effector position of `grasp` [m]: `lateral` along the hand x (in the horizontal plane), `depth` under
+    `top_z`."""
+    x_axis = grasp_orientation(start, grasp.yaw_deg).as_matrix()[:, 0]
+    horizontal = np.array([x_axis[0], x_axis[1]])
+    horizontal /= np.linalg.norm(horizontal)
+    xy = np.asarray(cube_xy, dtype=float) + grasp.lateral * horizontal
+    return np.array([xy[0], xy[1], top_z - grasp.depth])
+
+
+def cube_width(size: float, yaw_deg: float) -> float:
+    """Width of the cube between the fingers at `yaw_deg` (0: on two faces, 45: on two edges, the diagonal)."""
+    yaw = np.radians(yaw_deg)
+    return size * (abs(np.cos(yaw)) + abs(np.sin(yaw)))
+
+
+# --- Robot
+class PoseMover:
+    """Moves the end-effector with fr3_pose_controller, one goal at a time (see the module docstring)."""
+
+    def __init__(self, robot, cfg: GripperDemoConfig = CFG):
+        self.robot, self.cfg = robot, cfg
+        self.target: np.ndarray | None = None  # Last commanded position [m]
+        self._speed: float | None = None  # motion.max_linear_velocity set last
+
+    def activate(self) -> None:
+        from arm_client import CONFIG_DIR
+
+        self.robot.controller_switcher_client.switch_controller("fr3_pose_controller")
+        self.robot.fr3_pose_controller_parameters_client.load_param_config(file_path=CONFIG_DIR / "controllers" / "fr3_pose" / "default.yaml")
+        # Publish each goal once instead of republishing at 100 Hz (each repeat would be a new >= 0.5 s move)
+        self.robot.set_target_streaming(True)
+
+    def send(self, position, orientation: Rotation, speed: float) -> float:
+        """Publishes the goal, without waiting; returns the move's duration [s]."""
+        from arm_client.robot import Pose
+
+        position = np.asarray(position, dtype=float)
+        if position[2] < MIN_Z:
+            raise RuntimeError(f"Target z {position[2]:.3f} m under the controller's workspace ({MIN_Z} m)")
+        if speed != self._speed:
+            self.robot.fr3_pose_controller_parameters_client.set_parameters([("motion.max_linear_velocity", float(speed))])
+            time.sleep(0.01)  # The controller refreshes its parameters on its next update
+            self._speed = speed
+        current = self.robot.end_effector_pose
+        rotation = (orientation * current.orientation.inv()).magnitude()
+        duration = max(
+            float(np.linalg.norm(position - current.position)) / speed,
+            rotation / self.cfg.max_angular_speed,
+            self.cfg.min_move_s,
+        )
+        self.robot.publish_target(pose=Pose(position, orientation))
+        self.target = position.copy()
+        return duration
+
+    def move(self, position, orientation: Rotation, speed: float | None = None) -> None:
+        """Moves to `position` with `orientation` (blocking)."""
+        time.sleep(self.send(position, orientation, speed or self.cfg.move_speed) + self.cfg.settle_s)
+
+
+# --- Demo
+class SensorLost(RuntimeError):
+    """No fresh waveguide data: the demo stops (never move blind)."""
+
+
+@dataclass
+class Trial:
+    """One grasp, recorded as `grasp/trial`."""
+
+    index: int
+    round: int
+    name: str
+    depth: float  # m
+    yaw_deg: float
+    lateral: float  # m
+    position: list = field(default_factory=list)  # End-effector target at the grasp [m]
+    cube_width: float = float("nan")  # m, expected between the fingers
+    status: str = "started"  # "ok", or why it failed
+    contact: bool = False
+    contact_width: float | None = None  # m, gripper width when a hole got covered
+    contact_holes: list = field(default_factory=list)
+    contact_amplitudes: list = field(default_factory=list)  # Every hole's amplitude then
+    contact_t_mono: float | None = None
+    squeezed_width: float | None = None  # m, after the squeeze
+    t_start: float = 0.0  # CLOCK_MONOTONIC [s]
+    t_end: float | None = None
+
+
+class CubeExplorer:
+    """The sequence of the module docstring. `recorder` (recording.GripperRecorder or None) gets the events and
+    trials."""
+
+    def __init__(self, robot, gripper, touch: TouchSource, cfg: GripperDemoConfig = CFG, recorder=None):
         self.robot, self.gripper, self.touch, self.cfg = robot, gripper, touch, cfg
+        self.recorder = recorder
+        self.mover = PoseMover(robot, cfg) if robot is not None else None
+        self.top_z: float | None = None
+        self.start_orientation: Rotation | None = None
+
+    def event(self, phase: str, message: str, **data) -> None:
+        print(message)
+        if self.recorder is not None:
+            self.recorder.event(phase, message, **data)
 
     def _frame(self) -> TouchFrame:
+        """The latest waveguide frame; RuntimeError if older than `max_frame_age_s`."""
         frame = self.touch.latest()
-        return frame if frame is not None else TouchFrame()
+        if frame is None:
+            return TouchFrame()
+        if time.monotonic() - frame.t > self.cfg.max_frame_age_s:
+            raise SensorLost(f"No waveguide data for {time.monotonic() - frame.t:.1f} s")
+        return frame
 
-    def close_until(
-        self, target_width: float, speed: float, stop: Callable[[TouchFrame], bool]
-    ) -> tuple[bool, TouchFrame]:
+    def _fresh_frame(self, after: float, timeout: float = 1.0) -> TouchFrame:
+        """The first frame newer than `after` (CLOCK_MONOTONIC) [s]."""
+        t_end = time.monotonic() + timeout
+        while (frame := self.touch.latest()) is None or frame.t <= after:
+            if time.monotonic() > t_end:
+                raise SensorLost(f"No waveguide data for {timeout} s")
+            time.sleep(self.cfg.poll_s)
+        return frame
+
+    def _background(self, reason: str) -> TouchFrame:
+        """Records the background again (if the source can); returns the first frame after it."""
+        if hasattr(self.touch, "record_background"):
+            self.touch.record_background(reason)  # The stream pauses meanwhile
+        return self._fresh_frame(time.monotonic())
+
+    # --- Gripper
+    def close_until(self, target_width: float, speed: float, stop: Callable[[TouchFrame], bool]) -> tuple[bool, TouchFrame]:
         """Close towards `target_width` [m] at `speed` [m/s] until `stop(frame)` is true.
 
         Returns whether `stop` happened (False: the target width was reached first) and the frame then.
@@ -106,112 +275,294 @@ class EggGrasp:
         time.sleep(self.cfg.width_settle_s)
         return self.gripper.value
 
-    def grasp(self, mode: str, squeeze_mm: float, amplitude_rise: float) -> None:
+    def _gripper_to(self, width: float, speed: float) -> None:
+        width = float(np.clip(width, self.gripper.min_width, self.gripper.max_width))
+        self.gripper.set_target(width, speed=speed, block=True)
+
+    # --- 1-2. Surface
+    def find_top(self) -> float:
+        """Steps down with the gripper closed until a bottom hole is covered; returns the end-effector z then [m]."""
         cfg = self.cfg
+        self.event("surface_close", "Closing the gripper for the surface search")
+        self._gripper_to(cfg.closed_width, cfg.fast_speed)
+        start = np.array([*CUBE_XY, CUBE_TOP_GUESS + cfg.search_above])
+        self.event("surface_above", f"Above the cube at {np.round(start, 3)}", position=start)
+        self.mover.move(start, self.start_orientation)
+        frame = self._background("closed, above the cube")
+        if frame.covered_any(BOTTOM_HOLES):
+            raise RuntimeError(f"Bottom holes {sorted(frame.covered & BOTTOM_HOLES)} covered in the air")
 
-        # 2. Fast close, the egg must not be touched yet
-        print(f"\tFast closing to {cfg.fast_close_width * 1e3:.1f} mm at {cfg.fast_speed * 1e3:.1f} mm/s")
-        self.gripper.set_target(cfg.fast_close_width, speed=cfg.fast_speed, block=True)
+        z_end = CUBE_TOP_GUESS - cfg.search_below
+        self.event(
+            "surface_search",
+            f"Stepping down {cfg.search_step * 1e3:.1f} mm per goal to z = {z_end:.3f} m until holes {sorted(BOTTOM_HOLES)}",
+            z_start=start[2],
+            z_end=z_end,
+            step=cfg.search_step,
+        )
+        found = self.step_down(start, z_end, self.start_orientation, cfg.search_step, BOTTOM_HOLES)
+        if found is None:
+            raise RuntimeError(f"No contact down to z = {z_end:.3f} m: is the cube there (CUBE_XY, CUBE_TOP_GUESS)?")
+        frame, top = found
+        holes = sorted(frame.covered & BOTTOM_HOLES)
+        self.event(
+            "surface_contact",
+            f"Cube top at z = {top[2]:.4f} m (holes {holes}, commanded z {self.mover.target[2]:.4f} m)",
+            position=top,
+            holes=holes,
+            amplitudes=frame.amplitudes,
+            commanded=self.mover.target,
+        )
+        return float(top[2])
+
+    def step_down(self, start, z_end: float, orientation: Rotation, step: float, holes) -> tuple[TouchFrame, np.ndarray] | None:
+        """Steps down from `start` [m] to `z_end` [m], `step` [m] per goal, until one of `holes` is covered: then holds
+        there and returns the frame and the end-effector position at the contact; None if `z_end` is reached first.
+
+        fr3_pose_controller ignores a goal during a move, so each step ends before the next goal (or the hold) and the
+        arm stops at most one step past the contact."""
+        cfg, z = self.cfg, start[2]
+        speed = step / cfg.min_move_s
+        while z > z_end:
+            z = max(z - step, z_end)
+            t_step_end = time.monotonic() + self.mover.send([start[0], start[1], z], orientation, speed) + cfg.step_margin_s
+            while time.monotonic() < t_step_end:
+                frame = self._frame()
+                if frame.covered_any(holes):
+                    position = self.robot.end_effector_pose.position.copy()
+                    time.sleep(max(0.0, t_step_end - time.monotonic()))
+                    # Hold where the arm is: no push beyond the contact
+                    self.mover.move(self.robot.end_effector_pose.position, orientation)
+                    return frame, position
+                time.sleep(cfg.poll_s)
+        return None
+
+    def release_surface(self) -> None:
+        above = np.array([*CUBE_XY, self.top_z + self.cfg.clearance])
+        self.event("surface_release", "Up and opening the gripper", position=above)
+        self.mover.move(above, self.start_orientation)
+        self._gripper_to(self.cfg.open_width, self.cfg.fast_speed)
+
+    # --- 3. Grasps
+    def grasp(self, trial: Trial, grasp: Grasp) -> None:
+        cfg = self.cfg
+        orientation = grasp_orientation(self.start_orientation, grasp.yaw_deg)
+        target = grasp_position(CUBE_XY, self.top_z, grasp, self.start_orientation)
+        width = cube_width(CUBE_SIZE, grasp.yaw_deg)
+        trial.position, trial.cube_width = target.tolist(), width
+        if width + cfg.fast_margin > min(cfg.open_width, self.gripper.max_width):
+            raise RuntimeError(f"The cube ({width * 1e3:.0f} mm at {grasp.yaw_deg:g} deg) does not fit the open gripper")
+
+        above = np.array([target[0], target[1], self.top_z + cfg.clearance])
+        self.event("grasp_above", f"[{trial.index}] {grasp.name}: above at {np.round(above, 3)}", **asdict(grasp))
+        self.mover.move(above, orientation)
+        if cfg.background_each_grasp:
+            self._background(f"open, above grasp {trial.index}")
         if self._frame().covered:
-            raise RuntimeError(f"Holes {sorted(self._frame().covered)} covered before the contact search")
+            raise RuntimeError(f"Holes {sorted(self._frame().covered)} covered in the air, above the cube")
+        self.event("grasp_down", f"Down to z = {target[2]:.4f} m ({grasp.depth * 1e3:.0f} mm under the top)")
+        approach = np.array([target[0], target[1], max(target[2], self.top_z + cfg.grasp_approach)])
+        self.mover.move(approach, orientation)
+        landed = self.step_down(approach, target[2], orientation, cfg.grasp_step, BOTTOM_HOLES)
+        if landed is not None or self._frame().covered_any(BOTTOM_HOLES):
+            holes = sorted((landed[0] if landed else self._frame()).covered & BOTTOM_HOLES)
+            raise RuntimeError(f"Bottom holes {holes} covered: a finger is on the cube")
 
-        # 3. Close until contact
-        print(f"\tClosing until contact (holes covered) at {cfg.contact_speed * 1e3:.1f} mm/s")
-        contact, frame = self.close_until(cfg.min_width, cfg.contact_speed, lambda f: bool(f.covered))
+        fast = width + cfg.fast_margin
+        self.event("fast_close", f"Fast closing to {fast * 1e3:.1f} mm", width=fast)
+        self._gripper_to(fast, cfg.fast_speed)
+        if self._frame().covered_any(FACE_HOLES):
+            raise RuntimeError(f"Holes {sorted(self._frame().covered & FACE_HOLES)} covered before the contact search")
+
+        stop_width = max(width - cfg.contact_overtravel, self.gripper.min_width)
+        self.event(
+            "contact_search",
+            f"Closing until a face hole is covered, at {cfg.contact_speed * 1e3:.1f} mm/s",
+            stop_width=stop_width,
+        )
+        contact, frame = self.close_until(stop_width, cfg.contact_speed, lambda f: f.covered_any(FACE_HOLES))
         if not contact:
-            raise RuntimeError(f"No contact down to {cfg.min_width * 1e3:.0f} mm: is the egg there?")
-        contact_width, contact_amplitude = self.width(), frame.amplitude
-        print(
-            f"Contact at {contact_width * 1e3:.1f} mm: holes {sorted(frame.covered)}, amplitude {contact_amplitude:.1f}"
+            raise RuntimeError(f"No contact down to {stop_width * 1e3:.1f} mm")
+        trial.contact, trial.contact_t_mono = True, frame.t
+        trial.contact_holes, trial.contact_amplitudes = sorted(frame.covered), list(frame.amplitudes)
+        trial.contact_width = self.width()
+        self.event(
+            "contact",
+            f"Contact at {trial.contact_width * 1e3:.1f} mm (expected {width * 1e3:.1f}): holes {trial.contact_holes}",
+            width=trial.contact_width,
+            holes=trial.contact_holes,
         )
 
-        # 4. Squeeze
-        print(f"\tSqueezing in {mode} mode, amplitude rise {amplitude_rise}, max {cfg.max_squeeze_mm:.1f} mm")
-        limit_mm = min(squeeze_mm, cfg.max_squeeze_mm) if mode == "squeeze" else cfg.max_squeeze_mm
-        target = max(contact_width - limit_mm * 1e-3, cfg.min_width)
-        if mode == "squeeze":
-            self.gripper.set_target(target, speed=cfg.squeeze_speed, block=True)
-            print(f"Squeezed {(contact_width - self.width()) * 1e3:.1f} mm")
-        else:
-            rose, frame = self.close_until(
-                target, cfg.squeeze_speed, lambda f: f.amplitude - contact_amplitude >= amplitude_rise
-            )
-            squeezed_mm = (contact_width - self.width()) * 1e3
-            if rose:
-                print(
-                    f"Amplitude {frame.amplitude:.1f} (+{frame.amplitude - contact_amplitude:.1f}): squeezed {squeezed_mm:.1f} mm"
-                )
-            else:
-                print(f"Amplitude rise not reached after {squeezed_mm:.1f} mm (max_squeeze_mm), holding there")
-
-    def run(self, mode: str, squeeze_mm: float, amplitude_rise: float) -> None:
-        cfg = self.cfg
-        print("Going to home position...")
-        # self.robot.home()  # joint_trajectory_controller: move_to plans with IK
-        orientation = self.robot.end_effector_pose.orientation  # Top-down grasp, as at home
-        self.gripper.set_target(cfg.open_width, speed=cfg.fast_speed, block=True)
-
-        # Change to fr3_pose_controller
-        # controller_name = "osc_controller"  # osc_controller, gravity_compensation, ....
-        # self.robot.controller_switcher_client.switch_controller(controller_name)
-        # self.robot.osc_controller_parameters_client.load_param_config(
-        #     file_path=CONFIG_DIR / "controllers" / "osc" / "default.yaml"
-        # )
-
-        # 1. Move to the egg
-        print(f"Moving to the egg at {EGG_POSITION} m, approach height {cfg.approach_height} m")
-        above = Pose(EGG_POSITION + [0.0, 0.0, cfg.approach_height], orientation)
-        self.robot.move_to(pose=above, speed=cfg.move_speed)
-        time.sleep(0.5)  # Wait for the robot to settle before going down
-
-        print(f"Going down to the egg")
-        self.robot.move_to(pose=Pose(EGG_POSITION, orientation), speed=cfg.move_speed)
-
-        print("Grasping...")
-        self.grasp(mode, squeeze_mm, amplitude_rise)
-
-        # 5. Lift, hold, put down, release
-        self.robot.move_to(pose=Pose(EGG_POSITION + [0.0, 0.0, cfg.lift_height], orientation), speed=cfg.move_speed)
-        print(f"Holding for {cfg.hold_s} s, amplitude {self._frame().amplitude:.1f}")
+        squeeze_to = max(trial.contact_width - cfg.squeeze_mm * 1e-3, self.gripper.min_width)
+        self.event("squeeze", f"Squeezing {cfg.squeeze_mm:.1f} mm", width=squeeze_to)
+        self.gripper.set_target(squeeze_to, speed=cfg.squeeze_speed, block=True)
+        trial.squeezed_width = self.width()
+        covered = sorted(self._frame().covered)
+        self.event(
+            "hold",
+            f"Holding {cfg.hold_s} s at {trial.squeezed_width * 1e3:.1f} mm, holes {covered}",
+            width=trial.squeezed_width,
+            holes=covered,
+        )
         time.sleep(cfg.hold_s)
-        self.robot.move_to(pose=Pose(EGG_POSITION, orientation), speed=cfg.move_speed)
-        self.gripper.set_target(cfg.open_width, speed=cfg.fast_speed, block=True)
-        self.robot.move_to(pose=above, speed=cfg.move_speed)
-        self.robot.home()
+
+    def _release(self, trial: Trial) -> None:
+        """Opens and goes up, after a grasp (or a failed one)."""
+        self.event("release", f"[{trial.index}] Opening and going up")
+        self._gripper_to(self.cfg.open_width, self.cfg.fast_speed)
+        above = np.array([*self.mover.target[:2], self.top_z + self.cfg.clearance])
+        self.mover.move(above, grasp_orientation(self.start_orientation, trial.yaw_deg))
+
+    def run_grasps(self, grasps: tuple[Grasp, ...], repetitions: int) -> list[Trial]:
+        trials = []
+        for round_ in range(repetitions):
+            for grasp in grasps:
+                trial = Trial(len(trials), round_, grasp.name, grasp.depth, grasp.yaw_deg, grasp.lateral)
+                trial.t_start = time.monotonic()
+                trials.append(trial)
+                try:
+                    self.grasp(trial, grasp)
+                    trial.status = "ok"
+                except SensorLost as e:
+                    trial.status = f"interrupted: {e}"
+                    raise
+                except RuntimeError as e:  # This grasp only: the next one may work
+                    trial.status = str(e)
+                    self.event("trial_failed", f"[{trial.index}] {grasp.name} failed: {e}")
+                except BaseException as e:  # Ctrl+C, timeouts: stop
+                    trial.status = f"interrupted: {e!r}"
+                    raise
+                finally:  # Also on Ctrl+C and timeouts: the trial is recorded
+                    trial.t_end = time.monotonic()
+                    if self.recorder is not None:
+                        self.recorder.trial(asdict(trial))
+                self._release(trial)
+        return trials
+
+    # --- Sequence
+    def run(self, grasps: tuple[Grasp, ...], repetitions: int, surface_only: bool = False) -> list[Trial]:
+        self.mover.activate()
+        self.start_orientation = self.robot.end_effector_pose.orientation  # Top-down, as at home
+        self.event("start", "Surface search", cube_xy=CUBE_XY, cube_size=CUBE_SIZE, top_guess=CUBE_TOP_GUESS)
+        self.top_z = self.find_top()
+        self.release_surface()
+        trials = [] if surface_only else self.run_grasps(grasps, repetitions)
+        ok = sum(t.status == "ok" for t in trials)
+        self.event("done", f"Done: cube top z = {self.top_z:.4f} m, {ok}/{len(trials)} grasps ok", top_z=self.top_z)
+        return trials
+
+
+def robot_state(robot, gripper) -> dict:
+    """The `recording.GRIPPER_STATE_FIELDS` now; a field not available yet is None."""
+
+    def get(fn):
+        try:
+            return fn()
+        except Exception:  # Not received yet
+            return None
+
+    pose, target = get(lambda: robot.end_effector_pose), get(lambda: robot.target_pose)
+    wrench = get(lambda: robot.end_effector_external_wrench) or {}
+    return {
+        "position": None if pose is None else pose.position,
+        "orientation": None if pose is None else pose.orientation.as_quat(),
+        "target_position": None if target is None else target.position,
+        "target_orientation": None if target is None else target.orientation.as_quat(),
+        "q": get(lambda: robot.q),
+        "dq": get(lambda: robot.dq),
+        "tau": get(lambda: robot.tau),
+        "tau_ext": get(lambda: robot.external_joint_torques),
+        "force": wrench.get("force"),
+        "torque": wrench.get("torque"),
+        "gripper_width": get(lambda: gripper.value),
+        "gripper_joints": get(lambda: gripper.joint_states),
+    }
+
+
+def _json_default(value):
+    if isinstance(value, (np.ndarray, np.generic)):
+        return value.tolist()
+    if isinstance(value, (set, frozenset)):
+        return sorted(value)
+    return str(value)  # Paths
+
+
+def _submodule_commit() -> str | None:
+    import subprocess
+
+    from touch import WAVEGUIDE_REPO
+
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=WAVEGUIDE_REPO, capture_output=True, text=True, timeout=5)
+        return out.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--mode", choices=["squeeze", "amplitude"], default="squeeze")
-    parser.add_argument("--squeeze-mm", type=float, default=1.0, help="squeeze mode: closing after the contact [mm]")
-    parser.add_argument("--amplitude-rise", type=float, default=None, help="amplitude mode: rise to stop at")
-    add_teensy_args(parser)
+    names = [g.name for g in GRASPS]
+    parser.add_argument("--grasps", nargs="+", choices=names, default=names, help="positions of GRASPS to do")
+    parser.add_argument("--repetitions", type=int, default=REPETITIONS, help=f"rounds over the grasps ({REPETITIONS})")
+    parser.add_argument("--surface-only", action="store_true", help="steps 1-2 only (find the cube top)")
+    parser.add_argument("--no-home", action="store_true", help="start from where the arm is, not from home")
+    parser.add_argument("--no-record", action="store_true", help="do not save the run")
+    parser.add_argument("--notes", default="", help="purpose of the run, saved in its metadata")
+    add_pywg_args(parser)
     args = parser.parse_args()
-    if args.mode == "amplitude" and args.amplitude_rise is None:
-        parser.error("--mode amplitude needs --amplitude-rise")
-    if args.squeeze_mm > CFG.max_squeeze_mm:
-        parser.error(f"--squeeze-mm is limited to {CFG.max_squeeze_mm} mm (GripperDemoConfig.max_squeeze_mm)")
+    grasps = tuple(g for g in GRASPS if g.name in args.grasps)
+    cfg_touch = pywg_config(args)
+    if not cfg_touch.calibration_path.exists():
+        parser.exit(1, f"Error: no calibration at {cfg_touch.calibration_path} (--sensor-calibration)\n")
 
-    try:
-        touch = TeensyTouchSource(teensy_config(args))
-    except (FileNotFoundError, ValueError) as e:
-        parser.exit(1, f"Error: {e}\n")
+    import recording
+    from arm_client.gripper.franka_hand import Gripper
+    from arm_client.robot import Robot
+
+    logger = recorder = None
+    if not args.no_record:
+        metadata = {
+            "args": vars(args),
+            "demo": asdict(CFG),
+            "teensy": asdict(cfg_touch),
+            "cube": {"xy": CUBE_XY, "size": CUBE_SIZE, "top_guess": CUBE_TOP_GUESS},
+            "grasps": [asdict(g) for g in grasps],
+            "holes": {"bottom": sorted(BOTTOM_HOLES), "face": sorted(FACE_HOLES)},
+            "pywg_commit": _submodule_commit(),
+        }
+        logger = recording.start_logger("gripper", args.notes, json.loads(json.dumps(metadata, default=_json_default)))
+        recorder = recording.GripperRecorder(logger, Path(logger.run_dir))
+        print(f"Recording to {logger.run_dir}")
 
     robot = Robot(namespace="fr3")
     gripper = Gripper(namespace="fr3")
-    robot.wait_until_ready()
-    gripper.wait_until_ready()
-
+    touch = PywgTouchSource(cfg_touch, listener=recorder)
     try:
-        touch.start()
-        EggGrasp(robot, gripper, touch).run(args.mode, args.squeeze_mm, args.amplitude_rise)
+        robot.wait_until_ready()
+        gripper.wait_until_ready()
+        if recorder is not None:
+            recorder.start_state(lambda: robot_state(robot, gripper))
+        if not args.no_home:
+            print("Going home...")
+            robot.home()
+        gripper.set_target(min(CFG.open_width, gripper.max_width), speed=CFG.fast_speed, block=True)
+        touch.start()  # Background: gripper open, in the air
+        CubeExplorer(robot, gripper, touch, CFG, recorder).run(grasps, args.repetitions, args.surface_only)
+        print("Going home...")
+        robot.home()
     except KeyboardInterrupt:
         print()
     except (RuntimeError, TimeoutError) as e:
         print(f"Stopping: {e}")
+        if recorder is not None:
+            recorder.event("error", str(e))
     finally:
-        # The robot holds the last target, the gripper its width
+        # The arm holds its last target, the gripper its width
         touch.close()
+        if recorder is not None:
+            recorder.stop()
+            logger.stop()
+            print(f"Recorded to {logger.run_dir}")
         robot.shutdown()
 
 

@@ -161,6 +161,8 @@ waveguide-sensor = "python experiments/waveguide/sensor.py"
 
 [feature.waveguide.pypi-dependencies]
 pyqt5 = "*"
+# Waveguide processing and Teensy link (submodule, branch pywg; pyqtgraph uses the PyQt5 above)
+pywg = { path = "external/WAVEGUIDE_HOLES_PROJECT/pywg", editable = true }
 
 # -----------------------------
 # MARK: Dev
