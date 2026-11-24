@@ -381,6 +381,47 @@ def test_stale_waveguide_stops_the_search(explorer):
         demo.find_top()
 
 
+def test_stop_request_stops_the_sequence(explorer):
+    demo, world, _ = explorer
+    demo.stop_requested.set()
+    with pytest.raises(wg_gripper_demo.StopRequested):
+        demo.run((Grasp("center", depth=0.015),), repetitions=1)
+    assert demo.last_message == "Surface search"
+
+
+def test_live_plot_renders(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("pyqtgraph")
+    import signal
+
+    import gripper_live_plot
+    import pyqtgraph as pg
+    from pyqtgraph.Qt import QtCore
+
+    class Moving:
+        """A touch source whose amplitudes move with time."""
+
+        threshold = 0.5
+
+        def latest(self):
+            phase = time.monotonic() * 5.0
+            amplitudes = tuple(max(0.0, np.sin(phase + 0.3 * i)) * 1.2 for i in HOLE_IDS)
+            covered = tuple(HoleTouch(i, 0.0, a) for i, a in zip(HOLE_IDS, amplitudes) if a > 0.5)
+            return TouchFrame(covered, amplitudes=amplitudes, hole_ids=HOLE_IDS)
+
+    np.testing.assert_allclose(gripper_live_plot.frame_amplitudes(TouchFrame((HoleTouch(3, 0, 1),)), [2, 3]), [0, 1])
+    app = pg.mkQApp()
+    QtCore.QTimer.singleShot(400, app.quit)
+    sigint = signal.getsignal(signal.SIGINT)
+    done = threading.Event()
+    done.set()
+    try:
+        status = lambda: {"message": "Closing until contact", "width": 0.04, "z": 0.1}  # noqa: E731
+        gripper_live_plot.show(Moving(), HOLE_IDS, status, done, lambda: 0.5, history_s=2.0)
+    finally:
+        signal.signal(signal.SIGINT, sigint)
+
+
 def test_finger_on_the_cube_fails_the_grasp(explorer):
     demo, world, log = explorer
     demo.run((), repetitions=1, surface_only=True)

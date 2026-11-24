@@ -22,6 +22,7 @@ it stops at most one step (1 mm) past the contact. The cube top found this way a
     pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --notes "cube 40 mm, take 1"
     pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --repetitions 1 --grasps center_d15 edges_d15
     pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --surface-only     # step 1-2 only
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --live-plot        # amplitudes while it runs
     pixi run -e wg python experiments/waveguide/touch.py --input pywg                 # check the sensor first
 
 Without the sensor (`--input terminal`, to test the arm and the gripper), contacts are typed in the terminal: a tap
@@ -34,6 +35,7 @@ goes down to CUBE_TOP_GUESS - search_below.
 
 import argparse
 import json
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -186,6 +188,10 @@ class SensorLost(RuntimeError):
     """No fresh waveguide data: the demo stops (never move blind)."""
 
 
+class StopRequested(KeyboardInterrupt):
+    """The live plot was closed: the demo stops at its next waveguide check, like Ctrl+C."""
+
+
 @dataclass
 class Trial:
     """One grasp, recorded as `grasp/trial`."""
@@ -219,14 +225,23 @@ class CubeExplorer:
         self.mover = PoseMover(robot, cfg) if robot is not None else None
         self.top_z: float | None = None
         self.start_orientation: Rotation | None = None
+        self.stop_requested = threading.Event()  # Set from another thread (the live plot): StopRequested
+        self.last_message = ""  # Of the last event, for the live plot
+
+    def _check_stop(self) -> None:
+        if self.stop_requested.is_set():
+            raise StopRequested("Stop requested")
 
     def event(self, phase: str, message: str, **data) -> None:
         print(message)
+        self.last_message = message
         if self.recorder is not None:
             self.recorder.event(phase, message, **data)
+        self._check_stop()
 
     def _frame(self) -> TouchFrame:
         """The latest waveguide frame; RuntimeError if older than `max_frame_age_s`."""
+        self._check_stop()
         frame = self.touch.latest()
         if frame is None:
             return TouchFrame()
@@ -238,6 +253,7 @@ class CubeExplorer:
         """The first frame newer than `after` (CLOCK_MONOTONIC) [s]."""
         t_end = time.monotonic() + timeout
         while (frame := self.touch.latest()) is None or frame.t <= after:
+            self._check_stop()
             if time.monotonic() > t_end:
                 raise SensorLost(f"No waveguide data for {timeout} s")
             time.sleep(self.cfg.poll_s)
@@ -487,6 +503,57 @@ def robot_state(robot, gripper) -> dict:
     }
 
 
+def run_with_live_plot(sequence: Callable[[], None], explorer: CubeExplorer, touch, hole_ids, robot, gripper) -> None:
+    """`sequence` in a background thread, with the live plot (`gripper_live_plot.show`) in this one (Qt needs the main
+    thread). Closing the window (or Ctrl+C) stops the sequence at its next waveguide check; its error is raised here."""
+    import gripper_live_plot  # Qt, only needed here
+
+    done, errors = threading.Event(), []
+
+    def control() -> None:
+        try:
+            sequence()
+        except BaseException as e:  # noqa: BLE001, raised again below
+            errors.append(e)
+        finally:
+            done.set()
+
+    def status() -> dict:
+        def get(fn):
+            try:
+                return fn()
+            except Exception:  # Not received yet
+                return None
+
+        return {
+            "message": explorer.last_message,
+            "width": get(lambda: gripper.value),
+            "z": get(lambda: robot.end_effector_pose.position[2]),
+        }
+
+    thread = threading.Thread(target=control, name="gripper_demo", daemon=True)
+    thread.start()
+    try:
+        gripper_live_plot.show(touch, hole_ids, status, done, lambda: getattr(touch, "threshold", 0.0) or 0.5)
+    finally:
+        explorer.stop_requested.set()
+        if thread.is_alive():
+            print("Stopping the demo...")
+        thread.join(timeout=15.0)  # A move or the hold finishes first
+    if errors and not isinstance(errors[0], StopRequested):
+        raise errors[0]
+    if errors or thread.is_alive():
+        raise KeyboardInterrupt
+
+
+def _hole_ids(input_: str, cfg_touch) -> list[int]:
+    """The holes of the calibration (pywg), or 1-29 (terminal)."""
+    if input_ != "pywg":
+        return list(range(1, 30))
+    with np.load(cfg_touch.calibration_path) as cal:
+        return [int(i) for i in cal["hole_ids"]]
+
+
 def _json_default(value):
     if isinstance(value, (np.ndarray, np.generic)):
         return value.tolist()
@@ -516,6 +583,7 @@ def main():
     parser.add_argument("--no-home", action="store_true", help="start from where the arm is, not from home")
     parser.add_argument("--no-record", action="store_true", help="do not save the run")
     parser.add_argument("--notes", default="", help="purpose of the run, saved in its metadata")
+    parser.add_argument("--live-plot", action="store_true", help="show the hole amplitudes while it runs")
     parser.add_argument(
         "--input",
         choices=["pywg", "terminal"],
@@ -554,7 +622,9 @@ def main():
         touch = PywgTouchSource(cfg_touch, listener=recorder)
     else:
         touch = TerminalTouchSource(TERMINAL_ALIASES)
-    try:
+    explorer = CubeExplorer(robot, gripper, touch, CFG, recorder)
+
+    def sequence():
         robot.wait_until_ready()
         gripper.wait_until_ready()
         if recorder is not None:
@@ -564,9 +634,17 @@ def main():
             robot.home()
         gripper.set_target(min(CFG.open_width, gripper.max_width), speed=CFG.fast_speed, block=True)
         touch.start()  # pywg: background with the gripper open, in the air
-        CubeExplorer(robot, gripper, touch, CFG, recorder).run(grasps, args.repetitions, args.surface_only)
-        print("Going home...")
-        robot.home()
+        explorer.run(grasps, args.repetitions, args.surface_only)
+        if not args.no_home:
+            print("Going home...")
+            robot.home()
+
+    try:
+        if args.live_plot:
+            hole_ids = _hole_ids(args.input, cfg_touch)
+            run_with_live_plot(sequence, explorer, touch, hole_ids, robot, gripper)
+        else:
+            sequence()
     except KeyboardInterrupt:
         print()
     except (RuntimeError, TimeoutError) as e:
