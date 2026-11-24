@@ -46,6 +46,16 @@ def test_frame_amplitudes():
     assert TouchFrame().peak_amplitude() == 0.0
 
 
+def test_terminal_aliases_are_the_contacts():
+    from touch import TerminalTouchSource
+
+    source = TerminalTouchSource(wg_gripper_demo.TERMINAL_ALIASES)
+    holes, tap = source.parse("t bottom")
+    assert tap and set(holes) <= BOTTOM_HOLES and holes
+    holes, tap = source.parse("t face")
+    assert tap and set(holes) <= FACE_HOLES and holes
+
+
 # --- Geometry
 def test_cube_width():
     assert cube_width(0.04, 0.0) == pytest.approx(0.04)

@@ -23,6 +23,13 @@ it stops at most one step (1 mm) past the contact. The cube top found this way a
     pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --repetitions 1 --grasps center_d15 edges_d15
     pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --surface-only     # step 1-2 only
     pixi run -e wg python experiments/waveguide/touch.py --input pywg                 # check the sensor first
+
+Without the sensor (`--input terminal`, to test the arm and the gripper), contacts are typed in the terminal: a tap
+`t bottom` (hole 15) ends the surface search, `t face` (holes 5 and 25) is the grasp contact; the tap lasts 0.2 s, so
+nothing is left covered for the next step. Remove the cube (or raise CUBE_TOP_GUESS): untapped, the surface search
+goes down to CUBE_TOP_GUESS - search_below.
+
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --input terminal --no-record --repetitions 1
 """
 
 import argparse
@@ -34,7 +41,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.spatial.transform import Rotation
-from touch import PywgTouchSource, TouchFrame, TouchSource, add_pywg_args, pywg_config
+from touch import PywgTouchSource, TerminalTouchSource, TouchFrame, TouchSource, add_pywg_args, pywg_config
 
 # --- Update for the set-up
 CUBE_XY = np.array([0.45, 0.0])  # m, base frame: the cube's centre. TODO: measure
@@ -46,6 +53,7 @@ REPETITIONS = 3  # Rounds over GRASPS
 
 BOTTOM_HOLES = frozenset(range(11, 20))  # On the fingertips: the surface contact
 FACE_HOLES = frozenset(range(1, 11)) | frozenset(range(20, 30))  # On the inner faces of the fingers
+TERMINAL_ALIASES = {"bottom": (15,), "face": (5, 25)}  # --input terminal: names for the contacts to type
 MIN_Z = 0.05  # m, fr3_pose_controller workspace.min z (configs/controllers/fr3_pose/default.yaml): goals are clipped
 
 
@@ -508,11 +516,17 @@ def main():
     parser.add_argument("--no-home", action="store_true", help="start from where the arm is, not from home")
     parser.add_argument("--no-record", action="store_true", help="do not save the run")
     parser.add_argument("--notes", default="", help="purpose of the run, saved in its metadata")
+    parser.add_argument(
+        "--input",
+        choices=["pywg", "terminal"],
+        default="pywg",
+        help="pywg: the waveguide (Teensy V2 over USB); terminal: contacts typed, without the sensor",
+    )
     add_pywg_args(parser)
     args = parser.parse_args()
     grasps = tuple(g for g in GRASPS if g.name in args.grasps)
     cfg_touch = pywg_config(args)
-    if not cfg_touch.calibration_path.exists():
+    if args.input == "pywg" and not cfg_touch.calibration_path.exists():
         parser.exit(1, f"Error: no calibration at {cfg_touch.calibration_path} (--sensor-calibration)\n")
 
     import recording
@@ -524,7 +538,7 @@ def main():
         metadata = {
             "args": vars(args),
             "demo": asdict(CFG),
-            "teensy": asdict(cfg_touch),
+            "teensy": asdict(cfg_touch) if args.input == "pywg" else None,
             "cube": {"xy": CUBE_XY, "size": CUBE_SIZE, "top_guess": CUBE_TOP_GUESS},
             "grasps": [asdict(g) for g in grasps],
             "holes": {"bottom": sorted(BOTTOM_HOLES), "face": sorted(FACE_HOLES)},
@@ -536,7 +550,10 @@ def main():
 
     robot = Robot(namespace="fr3")
     gripper = Gripper(namespace="fr3")
-    touch = PywgTouchSource(cfg_touch, listener=recorder)
+    if args.input == "pywg":
+        touch = PywgTouchSource(cfg_touch, listener=recorder)
+    else:
+        touch = TerminalTouchSource(TERMINAL_ALIASES)
     try:
         robot.wait_until_ready()
         gripper.wait_until_ready()
@@ -546,7 +563,7 @@ def main():
             print("Going home...")
             robot.home()
         gripper.set_target(min(CFG.open_width, gripper.max_width), speed=CFG.fast_speed, block=True)
-        touch.start()  # Background: gripper open, in the air
+        touch.start()  # pywg: background with the gripper open, in the air
         CubeExplorer(robot, gripper, touch, CFG, recorder).run(grasps, args.repetitions, args.surface_only)
         print("Going home...")
         robot.home()
