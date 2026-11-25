@@ -108,6 +108,10 @@ class GripperDemoConfig:
     poll_s: float = 0.002  # Period of the waveguide checks while closing or stepping
     step_margin_s: float = 0.05  # After each surface search step, before its next goal (a goal during a move is lost)
     max_frame_age_s: float = 0.5  # Older waveguide data stops the demo (the stream died): never move blind
+    debug_period_s: float = 0.2  # While the gripper closes: the width and the covered holes printed this often
+    # On the stop condition: also the franka_gripper stop service, in case the action's cancel is not honoured
+    stop_service: bool = True
+    width_timeout_s: float = 2.0  # Waiting for a gripper joint state newer than a stop
     close_timeout_s: float = 20.0
     # The gripper width is published at 15 Hz (franka_gripper state_publish_rate): wait for a fresh one
     width_settle_s: float = 0.15
@@ -265,38 +269,90 @@ class CubeExplorer:
             self.touch.record_background(reason)  # The stream pauses meanwhile
         return self._fresh_frame(time.monotonic())
 
+    # --- Debug output
+    def _width_text(self) -> str:
+        """The gripper width and the age of its joint state (the width is only as fresh as it)."""
+        try:
+            width = self.gripper.value
+        except RuntimeError:
+            return "width ?"
+        age = getattr(self.gripper, "joint_state_age", None)
+        return f"width {width * 1e3:.1f} mm" + ("" if age is None else f" ({age * 1e3:.0f} ms old)")
+
+    @staticmethod
+    def _holes_text(frame: TouchFrame) -> str:
+        covered = frame.covered
+        return (
+            f"covered {sorted(covered) or '-'} (faces {sorted(covered & FACE_HOLES) or '-'}, "
+            f"tips {sorted(covered & BOTTOM_HOLES) or '-'}), peak faces {frame.peak_amplitude(FACE_HOLES):.2f} "
+            f"tips {frame.peak_amplitude(BOTTOM_HOLES):.2f}, data {(time.monotonic() - frame.t) * 1e3:.0f} ms old"
+        )
+
     # --- Gripper
-    def close_until(self, target_width: float, speed: float, stop: Callable[[TouchFrame], bool]) -> tuple[bool, TouchFrame]:
-        """Close towards `target_width` [m] at `speed` [m/s] until `stop(frame)` is true.
+    def close_until(self, target_width: float, speed: float, stop: Callable[[TouchFrame], bool], what: str = "stop condition") -> tuple[bool, TouchFrame]:
+        """Close towards `target_width` [m] at `speed` [m/s] until `stop(frame)` (`what`, for the prints) is true.
 
         Returns whether `stop` happened (False: the target width was reached first) and the frame then.
         """
+        cfg = self.cfg
+        t0 = time.monotonic()
+        print(f"  gripper: closing to {target_width * 1e3:.1f} mm at {speed * 1e3:.1f} mm/s until {what}; {self._width_text()}")
         future = self.gripper.set_target(target_width, speed=speed, block=False)
-        t_end = time.monotonic() + self.cfg.close_timeout_s
+        t_end, t_print = t0 + cfg.close_timeout_s, t0
         try:
             while not future.done():
                 frame = self._frame()
+                now = time.monotonic()
                 if stop(frame):
-                    future.cancel()
-                    self._wait(future)
+                    print(f"  gripper: {what} after {now - t0:.2f} s, {self._width_text()}: {self._holes_text(frame)}")
+                    self._stop_gripper(future)
                     return True, frame
-                if time.monotonic() > t_end:
+                if now >= t_print:
+                    print(f"    {now - t0:5.2f} s  {self._width_text()}  {self._holes_text(frame)}")
+                    t_print = now + cfg.debug_period_s
+                if now > t_end:
                     raise TimeoutError("Gripper did not reach its target width in time")
-                time.sleep(self.cfg.poll_s)
+                time.sleep(cfg.poll_s)
         except BaseException:  # Also on Ctrl+C: never leave the gripper closing
             future.cancel()
             raise
-        return False, self._frame()
+        frame = self._frame()
+        result = getattr(future, "result", lambda: None)()
+        print(f"  gripper: reached the target without {what} after {time.monotonic() - t0:.2f} s (action result {result}), {self._width_text()}: {self._holes_text(frame)}")
+        return False, frame
 
-    def _wait(self, future) -> None:
-        t_end = time.monotonic() + self.cfg.close_timeout_s
+    def _stop_gripper(self, future) -> None:
+        """Cancels the closing action (and calls the stop service), then waits for the gripper to stop."""
+        cfg, t0 = self.cfg, time.monotonic()
+        sent = future.cancel()
+        stop = getattr(self.gripper, "stop", None)
+        stopped = stop(block=False) if cfg.stop_service and stop is not None else None
+        print(f"  gripper: cancel sent {sent}, stop service {'not used' if stopped is None else f'sent {stopped}'}")
+        t_end, t_print = t0 + cfg.close_timeout_s, t0
         while not future.done():
-            if time.monotonic() > t_end:
+            now = time.monotonic()
+            if now > t_end:
                 raise TimeoutError("Gripper did not stop in time")
+            if now >= t_print:
+                print(f"    stopping {now - t0:5.2f} s  {self._width_text()}")
+                t_print = now + cfg.debug_period_s
             time.sleep(0.01)
+        cancelled = getattr(future, "cancelled", lambda: None)()
+        print(f"  gripper: action ended {time.monotonic() - t0:.2f} s after the stop (cancelled {cancelled})")
+        self._t_stop = time.monotonic()
 
     def width(self) -> float:
+        """The gripper width [m], from a joint state received after the last stop (or after `width_settle_s`)."""
+        t_stop = getattr(self, "_t_stop", None)
         time.sleep(self.cfg.width_settle_s)
+        age = getattr(self.gripper, "joint_state_age", None)
+        if t_stop is not None and age is not None:
+            t_end = time.monotonic() + self.cfg.width_timeout_s
+            while (age := self.gripper.joint_state_age) is None or time.monotonic() - age < t_stop:
+                if time.monotonic() > t_end:
+                    print(f"  gripper: no joint state for {age:.1f} s after the stop: the width may be old")
+                    break
+                time.sleep(0.01)
         return self.gripper.value
 
     def _gripper_to(self, width: float, speed: float) -> None:
@@ -394,9 +450,13 @@ class CubeExplorer:
 
         fast = width + cfg.fast_margin
         self.event("fast_close", f"Fast closing to {fast * 1e3:.1f} mm", width=fast)
-        self._gripper_to(fast, cfg.fast_speed)
-        if self._frame().covered_any(FACE_HOLES):
-            raise RuntimeError(f"Holes {sorted(self._frame().covered & FACE_HOLES)} covered before the contact search")
+        print(f"  waveguide before closing: {self._holes_text(self._frame())}")
+        # Watched too: with a wrong CUBE_SIZE the fast close would squeeze the cube
+        early, frame = self.close_until(fast, cfg.fast_speed, lambda f: f.covered_any(FACE_HOLES), "a face hole (early)")
+        if early:
+            raise RuntimeError(
+                f"Face holes {sorted(frame.covered & FACE_HOLES)} covered during the fast close to {fast * 1e3:.1f} mm: is CUBE_SIZE ({CUBE_SIZE * 1e3:.0f} mm) right?"
+            )
 
         stop_width = max(width - cfg.contact_overtravel, self.gripper.min_width)
         self.event(
@@ -404,7 +464,7 @@ class CubeExplorer:
             f"Closing until a face hole is covered, at {cfg.contact_speed * 1e3:.1f} mm/s",
             stop_width=stop_width,
         )
-        contact, frame = self.close_until(stop_width, cfg.contact_speed, lambda f: f.covered_any(FACE_HOLES))
+        contact, frame = self.close_until(stop_width, cfg.contact_speed, lambda f: f.covered_any(FACE_HOLES), "a face hole")
         if not contact:
             raise RuntimeError(f"No contact down to {stop_width * 1e3:.1f} mm")
         trial.contact, trial.contact_t_mono = True, frame.t
@@ -419,8 +479,10 @@ class CubeExplorer:
 
         squeeze_to = max(trial.contact_width - cfg.squeeze_mm * 1e-3, self.gripper.min_width)
         self.event("squeeze", f"Squeezing {cfg.squeeze_mm:.1f} mm", width=squeeze_to)
-        self.gripper.set_target(squeeze_to, speed=cfg.squeeze_speed, block=True)
+        ok = self.gripper.set_target(squeeze_to, speed=cfg.squeeze_speed, block=True)
+        self._t_stop = time.monotonic()
         trial.squeezed_width = self.width()
+        print(f"  gripper: squeeze action result {ok}, {self._width_text()}")
         covered = sorted(self._frame().covered)
         self.event(
             "hold",

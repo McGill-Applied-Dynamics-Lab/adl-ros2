@@ -214,6 +214,7 @@ class Gripper:
         self._prefix = f"{namespace}_" if namespace else ""
         self._joint_positions = None
         self._current_width = None
+        self._t_joint_state: float | None = None  # CLOCK_MONOTONIC of the last joint state
         self._callback_monitor = CallbackMonitor(self.node, stale_threshold=self.config.max_joint_delay)
 
         # Subscribe to joint states
@@ -277,12 +278,21 @@ class Gripper:
         try:
             joint_callback_data = self._callback_monitor.get_callback_data(callback_name)
             if joint_callback_data and joint_callback_data.is_stale:
-                self.node.get_logger().warn(f"{self._prefix}Gripper joint state is stale")
+                # Throttled: callers polling the width (plots, recorders) would print it at their rate
+                self.node.get_logger().warn(
+                    f"{self._prefix}Gripper joint state is stale ({self.joint_state_age:.1f} s old)",
+                    throttle_duration_sec=5.0,
+                )
         except ValueError:
             # Callback not found, which is expected if no data has been received yet
             pass
 
         return self._current_width
+
+    @property
+    def joint_state_age(self) -> float | None:
+        """Seconds since the last gripper joint state (the width's age), or None if none received yet."""
+        return None if self._t_joint_state is None else time.monotonic() - self._t_joint_state
 
     def is_ready(self) -> bool:
         """Returns True if the gripper is fully ready to operate."""
@@ -499,6 +509,7 @@ class Gripper:
             self._joint_positions = np.array(msg.position[:2])
             # Calculate width from joint positions (sum of both finger positions)
             self._current_width = self._joint_positions[0] + self._joint_positions[1]
+            self._t_joint_state = time.monotonic()
 
     def wait_for_action(self, action_future: GripperActionFuture, timeout: float = None) -> bool:
         """Wait for a non-blocking action to complete.

@@ -254,17 +254,26 @@ class FakeRobot:
 
 
 class FakeFuture:
+    """Like GripperActionFuture: the gripper closes 1 mm per done() check, until cancelled."""
+
     def __init__(self, gripper):
-        self.gripper, self.cancelled = gripper, False
+        self.gripper, self._cancelled = gripper, False
 
     def done(self):
-        if self.cancelled:
+        if self._cancelled:
             return True
         self.gripper.value = max(self.gripper.value - 1e-3, self.gripper.target)
         return self.gripper.value <= self.gripper.target
 
     def cancel(self):
-        self.cancelled = True
+        self._cancelled = True
+        return True
+
+    def cancelled(self):
+        return self._cancelled
+
+    def result(self):
+        return not self._cancelled
 
 
 class FakeGripper:
@@ -379,6 +388,14 @@ def test_stale_waveguide_stops_the_search(explorer):
     world.sensor_ok = False
     with pytest.raises(RuntimeError, match="waveguide data"):
         demo.find_top()
+
+
+def test_bigger_cube_stops_the_fast_close(explorer):
+    demo, world, log = explorer
+    world.size = wg_gripper_demo.CUBE_SIZE + 0.02  # Wider than the fast close target
+    trials = demo.run((Grasp("center", depth=0.015),), repetitions=1)
+    assert "during the fast close" in trials[0].status and "CUBE_SIZE" in trials[0].status
+    assert world.gripper.value == pytest.approx(0.08)  # Stopped on the contact, then released
 
 
 def test_stop_request_stops_the_sequence(explorer):
