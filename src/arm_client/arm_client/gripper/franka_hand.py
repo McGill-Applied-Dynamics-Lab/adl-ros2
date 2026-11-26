@@ -232,8 +232,22 @@ class Gripper:
         self._homing_client = ActionClient(self.node, Homing, self.config.homing_action)
         self._stop_client = self.node.create_client(Trigger, self.config.stop_service)
 
+        self._spinning = spin_node
         if spin_node:
             threading.Thread(target=self._spin_node, daemon=True).start()
+
+    def _wait_step(self) -> None:
+        """Wait a little for a future (one step of a blocking wait).
+
+        With the spin thread, it resolves the futures: just sleep. `rclpy.spin_once(self.node)`
+        there would move the node to the global executor and, when it returns, remove it from
+        there too: the node would then belong to no executor (no more joint states, futures
+        never done).
+        """
+        if self._spinning:
+            time.sleep(0.01)
+        else:
+            rclpy.spin_once(self.node, timeout_sec=0.1)
 
     def _spin_node(self):
         """Spin the node in a separate thread."""
@@ -457,7 +471,7 @@ class Gripper:
             if (self.node.get_clock().now() - start_time).nanoseconds / 1e9 > self.config.action_timeout:
                 self.node.get_logger().error(f"Timeout waiting for goal acceptance")
                 return False
-            rclpy.spin_once(self.node, timeout_sec=0.1)
+            self._wait_step()
 
         goal_handle = future.result()
         if not goal_handle.accepted:
@@ -471,7 +485,7 @@ class Gripper:
             if (self.node.get_clock().now() - start_time).nanoseconds / 1e9 > self.config.action_timeout:
                 self.node.get_logger().error(f"Timeout waiting for action result")
                 return False
-            rclpy.spin_once(self.node, timeout_sec=0.1)
+            self._wait_step()
 
         result = result_future.result()
         if result.result.success:
@@ -530,7 +544,7 @@ class Gripper:
         while not action_future.done():
             if (self.node.get_clock().now() - start_time).nanoseconds / 1e9 > timeout:
                 raise TimeoutError(f"Timeout waiting for action to complete")
-            rclpy.spin_once(self.node, timeout_sec=0.1)
+            self._wait_step()
 
         return action_future.result()
 
