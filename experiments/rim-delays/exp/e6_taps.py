@@ -56,8 +56,8 @@ TAP_DWELL_S = 0.3  # at depth, for a tap [s]
 # shown once the robot is ready, before the forces start (fr3_teleop --start-prompt)
 INSTRUCTIONS = (
     "E6 {method}, T = {rtt} — follow the guide window: taps and holds, handle held\n"
-    "{camera}Keep the blue dot (your hand) on the green line; the next seconds come in from the right.\n"
-    "Same grip for every condition. Click back on this terminal, then Enter."
+    "{camera}Keep the blue dot (your hand) on the green line.\n"
+    "Same grip for every condition. Press Enter to start the trial."
 )
 CAMERA = "START THE CAMERA (side view: the tool and the table in frame).\n"
 SURFACE = 0.083  # table height [m]
@@ -85,8 +85,14 @@ BASE = {
 
 def guide_seconds(pattern: str = GUIDE, hold_s: float = HOLD_S, hover_mm: float = HOVER_MM) -> float:
     """How long the guide takes [s]."""
-    cfg = GuideConfig(pattern=tuple(pattern.split(",")), hold_s=hold_s, depth=1e-3 * DEPTH_MM, hover=1e-3 * hover_mm,
-                      tap_speed=1e-2 * TAP_CMS, tap_dwell_s=TAP_DWELL_S)
+    cfg = GuideConfig(
+        pattern=tuple(pattern.split(",")),
+        hold_s=hold_s,
+        depth=1e-3 * DEPTH_MM,
+        hover=1e-3 * hover_mm,
+        tap_speed=1e-2 * TAP_CMS,
+        tap_dwell_s=TAP_DWELL_S,
+    )
     return Guide(cfg, SURFACE).duration_s
 
 
@@ -114,11 +120,15 @@ def conditions(video: bool = False) -> list[Condition]:
             flags["seconds"] = seconds(rtt)
             if video:
                 hold = VIDEO[(m, rtt)]
-                flags.update({
-                    "guide": VIDEO_GUIDE, "guide_hold_s": hold, "guide_hover_mm": VIDEO_HOVER_MM,
-                    "start_position": [START[0], START[1], SURFACE + 1e-3 * VIDEO_HOVER_MM],
-                    "seconds": seconds(rtt, guide_seconds(VIDEO_GUIDE, hold, VIDEO_HOVER_MM)),
-                })
+                flags.update(
+                    {
+                        "guide": VIDEO_GUIDE,
+                        "guide_hold_s": hold,
+                        "guide_hover_mm": VIDEO_HOVER_MM,
+                        "start_position": [START[0], START[1], SURFACE + 1e-3 * VIDEO_HOVER_MM],
+                        "seconds": seconds(rtt, guide_seconds(VIDEO_GUIDE, hold, VIDEO_HOVER_MM)),
+                    }
+                )
             flags["start_prompt"] = INSTRUCTIONS.format(
                 method=m, rtt=rtt if rtt == "5g" else f"{rtt} ms", camera=CAMERA if video else ""
             )
@@ -127,7 +137,11 @@ def conditions(video: bool = False) -> list[Condition]:
 
 
 if __name__ == "__main__":
-    args = parse(__doc__.split("\n")[0], extra=lambda p: p.add_argument(
-        "--video", action="store_true", help=f"the camera takes: the VIDEO conditions, saved under {VIDEO_EXP}/"))
+    args = parse(
+        __doc__.split("\n")[0],
+        extra=lambda p: p.add_argument(
+            "--video", action="store_true", help=f"the camera takes: the VIDEO conditions, saved under {VIDEO_EXP}/"
+        ),
+    )
     exp = VIDEO_EXP if args.video else "e6"
     run_experiment(exp, [] if args.analyse else conditions(video=args.video), BASE, exp_metrics.e6, args)

@@ -8,7 +8,7 @@ An experiment script sets its parameters at the top and calls [run_experiment][]
 1. asks before an Inverse3 run on the robot (run, skip or quit; ``--yes`` does not ask); scripted
    runs follow each other without asking. Every prompt takes a word or its first letter, and
    Enter picks the default (in capitals);
-2. runs ``fr3_teleop`` (``--sim``: ``sim_teleop.py``) with ``configs/teleop.yaml``, the experiment's
+2. runs ``fr3_teleop`` (``--sim``: ``sim_teleop.py``) with ``CONF`` (``configs/teleop_conf.yaml``), the experiment's
    base flags, the condition's flags and its delay; the run is saved as
    ``<OUT>/<robot|sim>/<exp>/<YYYYmmdd_HHMMSS>_<exp>_<condition>``, so nothing is ever overwritten.
    ``--home`` (if the experiment sets it) is passed to the session's first run only, and again
@@ -51,7 +51,7 @@ HERE = Path(__file__).resolve().parent
 RIM = HERE.parent
 sys.path[:0] = [str(RIM), str(RIM / "analysis"), str(RIM / "tools")]
 REPO = RIM.parents[1]
-CONF = REPO / "python/fr3_haptic/configs/teleop.yaml"
+CONF = RIM / "configs/teleop_conf.yaml"  # the experiments' base fr3_teleop config
 OUT = Path(os.environ.get("RIM_DELAYS_DATA", "~/data/franka/rim-delays")).expanduser()  # the runs; override on another machine
 TRACE_RTT_MS = {"5g": 45.0}  # rough mean round trip of a replayed trace, for the run length [ms]
 # Frozen feedback rates (tools/pilot_fm.py on pilots/fm_circle2): robot state 500 Hz (M1 ripple
@@ -138,7 +138,7 @@ def script_seconds(flags: dict) -> float | None:
 
 
 def rim_holds_orientation() -> bool:
-    """``rim_hold_orientation`` from ``configs/teleop.yaml``: whether M5 reduces with the end
+    """``rim_hold_orientation`` from ``CONF``: whether M5 reduces with the end
     effector's orientation held (then M4's mass and E1's directions come from the held Λ too)."""
     import yaml
 
@@ -159,7 +159,7 @@ def start_inertia(start_position, hold_orientation: bool | None = None) -> dict:
     """RIM's model at the joints ``fr3_teleop --home --start-position`` reaches (IK from home, as the
     robot's move does): ``Lambda`` (rotation free), ``Lambda_held`` (orientation held),
     ``Lambda_rim`` (the one M5 uses: ``hold_orientation``, default ``rim_hold_orientation`` in
-    teleop.yaml) and its eigen-decomposition (``eigvals``, ``eigvecs``)."""
+    ``CONF``) and its eigen-decomposition (``eigvals``, ``eigvecs``)."""
     os.environ.setdefault("JAX_PLATFORMS", "cpu")
     from lambda_map import Inertia, line_joints
 
