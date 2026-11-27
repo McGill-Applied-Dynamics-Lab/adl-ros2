@@ -126,3 +126,11 @@ def test_conditions_shuffle_is_seeded():
     a = demos.conditions(["zoh", "proxy-rim"], ["0", "850"], shuffle=True, seed=3)
     assert a == demos.conditions(["zoh", "proxy-rim"], ["0", "850"], shuffle=True, seed=3)
     assert sorted(a) == sorted(demos.conditions(["zoh", "proxy-rim"], ["0", "850"], shuffle=False))
+
+
+def test_landing_hand_on_the_table_at_go_must_lift_first():
+    g = Game(GameConfig(LANDING, rounds=1, go_s=3.0, touch_n=3.0))
+    r = g.rounds[0]
+    # on the table from before GO until GO + 0.5 s, lifted, back down at GO + 1.2 s
+    ref = run_referee(g, lambda t: 0.0 if r["t_go"] + 0.5 <= t < r["t_go"] + 1.2 else 5.0)
+    assert ref.touch_at[0] == pytest.approx(1.2, abs=0.02)

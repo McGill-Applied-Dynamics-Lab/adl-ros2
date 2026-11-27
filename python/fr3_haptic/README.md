@@ -82,6 +82,24 @@ pixi run -e humble fr3_demo landing --user bob --set rounds=5 hover_mm=60 --dry-
 | `landing` | on GO, touches the table as fast as possible, gently; nothing shows where the table is | time to contact and peak robot force |
 | `guided` | follows E6's taps and holds | E6's contact metrics |
 
+**Scores (offline).** `fr3_scores` scores every saved game run from what the robot did, each
+robot sample matched to the player's action that caused it (the measured command delay, as E6):
+
+```bash
+pixi run -e humble fr3_scores                       # every run under ~/data/franka/demos
+pixi run -e humble fr3_scores ~/data/franka/demos/landing/alice --gentle-n 15
+```
+
+| Demo | Per round |
+|------|-----------|
+| `force-target` | `robot_held` (the robot in the band for `hold_s`), `robot_err_at_felt_hold_N` (the robot's force while the player held the band, minus the target), peak and overshoot |
+| `landing` | `robot_contact_s` (GO → the robot touches, delay included), `robot_contact_after_action_s`, peak force within 1 s, impact speed, `gentle` (peak ≤ `--gentle-n`) |
+
+It writes `rounds.csv` and `runs.csv` to `<root>/scores/` and prints the summary per demo, method
+and delay. Table force: the simulated contact force in a sim run; on the robot `-task_force_z`
+while the tool is within 2 mm of the table. A landing touch counts only as a new contact after GO
+(a hand resting on the table at GO must lift first), in the window and in the score.
+
 The game window ([games.py](src/fr3_haptic/games.py)) shows only the operator's side: the felt
 force and the time, never the table or the hand's height (that would give P-P the table's position).
 Under delay, P-P's bar also shows the drag of the lagging robot (≈ K v T) in free air: the bar can
@@ -123,6 +141,7 @@ freezes the robot when plant samples are older than `--plant-max-age-ms`.
 | [games.py](src/fr3_haptic/games.py) | Visitor games (`--game force-target / landing`): rounds on the run's clock, their window |
 | [demos.py](src/fr3_haptic/demos.py) | `fr3_demo`: the demo registry and the session runner (user id, conditions, blind order) |
 | [demo_ui.py](src/fr3_haptic/demo_ui.py) | `fr3_demo_ui`: the launcher page (NiceGUI, localhost) |
+| [game_scores.py](src/fr3_haptic/game_scores.py) | `fr3_scores`: offline scores of the game runs, from the robot's side |
 | [live.py](src/fr3_haptic/live.py) | Live view in Foxglove (`ws://localhost:8766`, layout in [configs/foxglove_live_layout.json](configs/foxglove_live_layout.json)) |
 | [recorder.py](src/fr3_haptic/recorder.py) | Robot-side topics recorded during a run |
 | [adapters/model_estimator_adapter.py](src/fr3_haptic/adapters/model_estimator_adapter.py) | Pinocchio dynamics from the live robot state, as a `pyrim.DynModel` |

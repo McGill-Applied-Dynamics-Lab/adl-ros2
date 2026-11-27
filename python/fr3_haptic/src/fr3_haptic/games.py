@@ -170,13 +170,16 @@ class GameWindow:
 
 class Referee:
     """The window's state of play, from the felt force: time in the band (force-target), first
-    touch (landing). Display only: the scores are computed offline from the robot's force."""
+    touch (landing: a rising edge after GO, so a hand resting on the table at GO must lift and
+    touch again). Display only: the scores are computed offline from the robot's force."""
 
     def __init__(self, game: Game):
         self.game = game
         self.in_band_s: dict[int, float] = {}
         self.done_at: dict[int, float] = {}
         self.touch_at: dict[int, float] = {}
+        self.on_table = False  # landing: the last felt force is a touch (the countdown warns)
+        self._armed: set[int] = set()  # landing: off the table since GO
         self._last_t = math.nan
 
     def update(self, t: float, felt_n: float) -> None:
@@ -196,8 +199,13 @@ class Referee:
                     self.done_at[i] = t
             else:
                 self.in_band_s[i] = 0.0  # the hold must be continuous
-        elif r["t_go"] <= t < r["t_end"] and i not in self.touch_at and felt_n >= cfg.touch_n:
-            self.touch_at[i] = t - r["t_go"]
+        else:
+            self.on_table = felt_n >= cfg.touch_n
+            if r["t_go"] <= t < r["t_end"] and i not in self.touch_at:
+                if not self.on_table:
+                    self._armed.add(i)
+                elif i in self._armed:
+                    self.touch_at[i] = t - r["t_go"]
 
 
 def felt_force(telemetry, basis: np.ndarray) -> float:
@@ -284,6 +292,8 @@ def _round_text(cfg: GameConfig, referee: Referee, i: int, r: dict, t: float, n:
         return f"{k}: press to {r['target_n']:g} N", f"keep the bar in the green band for {cfg.hold_s:g} s " \
             f"({r['t_end'] - t:.0f} s left)"
     if t < r["t_go"]:
+        if referee.on_table:
+            return f"{k}: {r['t_go'] - t:.0f}...", "LIFT your hand: you are on the table"
         return f"{k}: {r['t_go'] - t:.0f}...", "hand still, above the table"
     if t < r["t_end"] and i not in referee.touch_at:
         return f"{k}: GO!", f"touch the table, gently ({t - r['t_go']:.1f} s)"

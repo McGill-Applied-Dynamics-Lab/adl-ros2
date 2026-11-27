@@ -13,6 +13,7 @@ dependencies = ["numpy", "pyrim", "haptic_teleop", "experiment_logger", "pyyaml"
 fr3_teleop = "fr3_haptic.teleop:main"
 fr3_plot = "fr3_haptic.plot_run:main"
 fr3_demo = "fr3_haptic.demos:main"
+fr3_scores = "fr3_haptic.game_scores:main"
 fr3_demo_ui = "fr3_haptic.demo_ui:main"
 
 [tool.hatch.build.targets.wheel]
