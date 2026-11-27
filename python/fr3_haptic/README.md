@@ -57,6 +57,38 @@ name). Priority is command line, then YAML, then the flag's default.
 2. Check the `axes` mapping of the Inverse3 without `--force`.
 3. Check the printed "felt" stiffness (`kv · scale · force_gain`) before enabling `--force`.
 
+## Demos for visitors
+
+`fr3_demo` runs a demo for one player over a list of conditions (method × round-trip delay):
+an unsaved practice run (P-P, no delay), then the conditions in a random order, the method hidden
+until each run is over. Each run waits for Enter at its prompt, and is saved under
+`~/data/franka/demos/<demo>/<user>/` (the game's rounds in `metadata.json` → `game`).
+
+The launcher is a local web page (NiceGUI, `http://127.0.0.1:8090`): the demo, its parameters, the
+user id and the conditions, then Start trial / Skip / Stop per run, the run's output below. The
+session lives in the server, so reloading the page keeps it; stopping the server (Ctrl-C) quits the
+session and waits for the run to exit. Every run gets a line in `session_log.jsonl` in the user's folder.
+
+```bash
+pixi run -e humble fr3_demo_ui                                       # opens the page
+pixi run -e humble fr3_demo --list                                   # demos, parameters (JSON)
+pixi run -e humble fr3_demo force-target --user alice --methods zoh proxy-god-object proxy-rim --rtts 850
+pixi run -e humble fr3_demo landing --user bob --set rounds=5 hover_mm=60 --dry-run
+```
+
+| Demo | The player | Score (offline, robot side) |
+|------|------------|-----------------------------|
+| `force-target` | presses to each target force (5, 10, 15 N) and holds it 2 s; the bar is the felt force | the robot's `task_force` against the target |
+| `landing` | on GO, touches the table as fast as possible, gently; nothing shows where the table is | time to contact and peak robot force |
+| `guided` | follows E6's taps and holds | E6's contact metrics |
+
+The game window ([games.py](src/fr3_haptic/games.py)) shows only the operator's side: the felt
+force and the time, never the table or the hand's height (that would give P-P the table's position).
+Under delay, P-P's bar also shows the drag of the lagging robot (≈ K v T) in free air: the bar can
+be in the band while the robot is not touching, which the robot's force shows. Every game run sets
+a floor 30 mm under the table on the commanded position (`max_depth_mm`), which bounds the push.
+The game also runs on the simulated arm (`experiments/rim-delays/sim_teleop.py --game ...`).
+
 ## How it works
 
 The haptic loop (device, rendering method, guards, watchdog) runs in its own process
@@ -88,6 +120,9 @@ freezes the robot when plant samples are older than `--plant-max-age-ms`.
 | [links.py](src/fr3_haptic/links.py) | Simulated delays on the two links |
 | [scripted.py](src/fr3_haptic/scripted.py) | Programmed operator |
 | [guide.py](src/fr3_haptic/guide.py) | Operator guide window for hand-in-the-loop contact runs |
+| [games.py](src/fr3_haptic/games.py) | Visitor games (`--game force-target / landing`): rounds on the run's clock, their window |
+| [demos.py](src/fr3_haptic/demos.py) | `fr3_demo`: the demo registry and the session runner (user id, conditions, blind order) |
+| [demo_ui.py](src/fr3_haptic/demo_ui.py) | `fr3_demo_ui`: the launcher page (NiceGUI, localhost) |
 | [live.py](src/fr3_haptic/live.py) | Live view in Foxglove (`ws://localhost:8766`, layout in [configs/foxglove_live_layout.json](configs/foxglove_live_layout.json)) |
 | [recorder.py](src/fr3_haptic/recorder.py) | Robot-side topics recorded during a run |
 | [adapters/model_estimator_adapter.py](src/fr3_haptic/adapters/model_estimator_adapter.py) | Pinocchio dynamics from the live robot state, as a `pyrim.DynModel` |

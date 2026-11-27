@@ -21,10 +21,13 @@ from pathlib import Path
 
 import numpy as np
 from experiment_logger import ExperimentLogger, LoggingConfig
+from fr3_haptic.games import Game, GameWindow
 from fr3_haptic.links import Links, LinksConfig
 from fr3_haptic.port import RobotPort
 from fr3_haptic.session import PROXY_METHODS, CommandLoop, CommandLoopConfig, RimModelLoop
 from fr3_haptic.teleop import (
+    START_QUIT,
+    START_SKIPPED,
     TAG,
     TWO_PORT,
     absolute_limits,
@@ -32,6 +35,7 @@ from fr3_haptic.teleop import (
     interface_basis,
     links_config,
     log_run_streams,
+    operator_start,
     resolve_rates,
     script_config,
     scripted_device,
@@ -45,6 +49,7 @@ from haptic_teleop import (
     ModelMailbox,
     PlantMailbox,
     StatusMailbox,
+    TelemetryMailbox,
     run_loop,
 )
 from haptic_teleop.config import FixedMassConfig, LinearConfig, RenderingConfigs, SafetyConfig, TDPAConfig
@@ -105,6 +110,11 @@ def main(argv: list[str] | None = None) -> None:
 
     haptic_state, status = HapticStateMailbox(dim), StatusMailbox()
     boxes += [haptic_state, status]
+    game = Game.from_args(args)
+    telemetry = None
+    if game is not None:  # the game window reads the felt force from it
+        telemetry = TelemetryMailbox(dim)
+        boxes.append(telemetry)
     model_box = None
     rim_loop = None
     if args.method == "proxy-rim":
@@ -165,6 +175,7 @@ def main(argv: list[str] | None = None) -> None:
         model=model_box,
         state_out=haptic_state,
         status_out=status,
+        telemetry=telemetry,
         cpu=args.haptic_cpu,
         rt_priority=args.haptic_rt_priority,
     )
@@ -180,6 +191,22 @@ def main(argv: list[str] | None = None) -> None:
         f"delays: feedback {LinksConfig.label(links_cfg.feedback)}, command {LinksConfig.label(links_cfg.command)}"
     )
 
+    game_window = None
+    if game is not None:
+        game_window = GameWindow(game, telemetry, frame.basis, f"SIM {args.operator or args.game}")
+        game_window.start()
+    if args.start_prompt:  # as fr3_teleop: wait for the operator (a launcher sends the line)
+        choice = operator_start(args.start_prompt)
+        if choice != "start":
+            if game_window is not None:
+                game_window.stop()
+            links.stop()
+            sim.close()
+            for box in boxes:
+                box.close()
+                box.unlink()
+            print(f"{TAG} not started ({choice}): nothing saved")
+            raise SystemExit(START_SKIPPED if choice == "skip" else START_QUIT)
     haptic = HapticProcess(spec)
     result = HapticResult(error="not started")
     t0 = time.monotonic()
@@ -189,6 +216,8 @@ def main(argv: list[str] | None = None) -> None:
             time.sleep(drain)
         haptic.start()
         t0 = time.monotonic()
+        if game_window is not None:
+            game_window.begin(t0)
         running = lambda: not loop.stopped and haptic.running  # noqa: E731
         if rim_loop is not None:
             threading.Thread(
@@ -209,6 +238,8 @@ def main(argv: list[str] | None = None) -> None:
         loop.shutdown_robot()
         links.stop()
         sim.close()
+        if game_window is not None:
+            game_window.stop()
 
     stop_reason = loop.shared.stop_reason or result.stop_reason
     if result.error:  # the haptic loop died: the run did not end, whatever the command loop saw
@@ -222,6 +253,7 @@ def main(argv: list[str] | None = None) -> None:
     metadata = {
         "sim": True,
         "sim_config": asdict(sim_cfg),
+        "game": game.describe() if game is not None else None,
         "args": {k: (list(v) if isinstance(v, tuple) else v) for k, v in vars(args).items()},
         "controller_gains": {"K": gains[0].tolist(), "D": gains[1].tolist()},
         "delays": {

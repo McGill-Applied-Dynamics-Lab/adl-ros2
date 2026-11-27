@@ -65,6 +65,8 @@ from utilities import apply_yaml_config
 
 from .adapters import RobotModelAdapter
 from .config import ModelConfig
+from .games import Game, GameWindow
+from .games import add_arguments as add_game_arguments
 from .guide import Guide, GuideWindow
 from .links import Links, LinksConfig, load_delay_trace
 from .live import LiveView, live_logger
@@ -383,6 +385,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=50.0,
         help="record robot state, commanded torques, task error/wrench and EE state at this rate [Hz]; 0 disables",
     )
+    g.add_argument("--operator", default="", help="who held the handle (a demo's user id), stored with the run")
+    add_game_arguments(p)
     return p
 
 
@@ -424,12 +428,19 @@ class _NotStarted(Exception):
     """The operator skipped or quit at ``--start-prompt``: the run never started."""
 
 
+PROMPT_MARK = "[Enter] start"  # in operator_start's input() line: a launcher waits for it before answering
+
+
 def operator_start(prompt: str) -> str:
-    """Show ``prompt`` (the run's instructions) and wait: ``start``, ``skip`` or ``quit``."""
+    """Show ``prompt`` (the run's instructions) and wait: ``start``, ``skip`` or ``quit`` (also
+    when stdin closes, e.g. the launcher died)."""
     bar = "=" * 78
     print(f"\n{TAG} {bar}\n" + "\n".join(f"{TAG}   {line}" for line in prompt.splitlines()) + f"\n{TAG} {bar}", flush=True)
     while True:
-        answer = input(f"{TAG} [Enter] start (forces on) | (s)kip | (q)uit > ").strip().lower()
+        try:
+            answer = input(f"{TAG} {PROMPT_MARK} (forces on) | (s)kip | (q)uit > ").strip().lower()
+        except EOFError:
+            return "quit"
         if answer in ("", "start"):  # not "s": that is skip
             return "start"
         if answer in ("s", "skip"):
@@ -698,6 +709,9 @@ def _run(args: argparse.Namespace, undo: _SetupUndo) -> None:
     guide = Guide.from_args(args) if args.guide else None
     if args.guide and guide is None:
         raise SystemExit(f"{TAG} --guide needs --contact-surface")
+    if args.guide and args.game:
+        raise SystemExit(f"{TAG} --guide and --game: one window at a time")
+    game = Game.from_args(args)  # checked before the robot moves
 
     # -- robot and controller setup --------------------------------------------------------------
     # Without rclpy's signal handler: it shuts the context down on Ctrl-C, before the run's
@@ -789,7 +803,7 @@ def _run(args: argparse.Namespace, undo: _SetupUndo) -> None:
     haptic_state, status = HapticStateMailbox(dim), StatusMailbox()
     boxes += [haptic_state, status]
     telemetry = None
-    if args.live_hz > 0:
+    if args.live_hz > 0 or game is not None:  # the game window reads the felt force from it
         telemetry = TelemetryMailbox(dim)
         boxes.append(telemetry)
     model_box = None
@@ -900,7 +914,7 @@ def _run(args: argparse.Namespace, undo: _SetupUndo) -> None:
         recorder = RobotStateRecorder(plant.node, args.robot_log_hz, seconds=args.seconds + 10.0)
         undo.add(recorder.close)
     live = None
-    if telemetry is not None:
+    if telemetry is not None and args.live_hz > 0:
         live = LiveView(
             live_logger(args.live_port),
             args.live_hz,
@@ -925,6 +939,13 @@ def _run(args: argparse.Namespace, undo: _SetupUndo) -> None:
         guide_window.start()
         undo.add(guide_window.stop)
         print(f"{TAG} guide: {args.guide} ({guide.duration_s:.1f} s), window open")
+    if game is not None:
+        if args.seconds < game.duration_s:
+            print(f"{TAG} WARNING: --seconds {args.seconds:g} ends the run before the game ({game.duration_s:.1f} s)")
+        guide_window = GameWindow(game, telemetry, frame.basis, args.operator or args.game)
+        guide_window.start()
+        undo.add(guide_window.stop)
+        print(f"{TAG} game: {args.game}, {len(game.rounds)} rounds ({game.duration_s:.1f} s), window open")
     haptic = HapticProcess(spec)
     result = HapticResult(error="not started")
     t0, t0_wall = time.monotonic(), time.time()
@@ -1018,6 +1039,7 @@ def _run(args: argparse.Namespace, undo: _SetupUndo) -> None:
 
     metadata = {
         "args": {k: (list(v) if isinstance(v, tuple) else v) for k, v in vars(args).items()},
+        "game": game.describe() if game is not None else None,  # its rounds on the run's clock
         "controller_gains": gains,
         "controller_params": controller_params,  # read back from the controller after setup
         "q0": q0,  # joints at the start of the run [rad]
