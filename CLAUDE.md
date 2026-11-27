@@ -130,6 +130,8 @@ Bilateral haptic teleoperation of the real FR3 with a Haply Inverse3, built on `
 
 ```bash
 pixi run -e humble fr3_teleop --conf python/fr3_haptic/configs/teleop.yaml [--method ...] [--force] [--save]
+pixi run -e humble fr3_demo_ui        # visitor demos (games), launcher page
+pixi run -e humble fr3_scores         # offline scores of the saved game runs
 ```
 
 ### Architecture
@@ -142,7 +144,7 @@ The haptic loop (device, rendering method, guards, watchdog) runs in its own ROS
 | Haptic → robot | `CommandLoop` streams targets to `osc_controller` | `--command-hz` |
 
 - Coupling methods (`zoh`, `linear`, `tdpa-zoh`, `tdpa-linear`): the leader state is the controller's target, and the controller's interface-axis gains are set to the coupling `kv`, `dv`.
-- Proxy methods (`proxy-rim`, `proxy-fixed-mass`): the proxy runs in the haptic process and is streamed as the target with a feedforward force (`-force`, clamped at `--feedforward-cap`).
+- Proxy methods (`proxy-rim`, `proxy-fixed-mass`, `proxy-god-object`): the proxy runs in the haptic process and is streamed as the target with a feedforward force (`-force`, clamped at `--feedforward-cap`).
 
 ### Key files
 | File | Role |
@@ -153,6 +155,10 @@ The haptic loop (device, rendering method, guards, watchdog) runs in its own ROS
 | [python/fr3_haptic/src/fr3_haptic/links.py](python/fr3_haptic/src/fr3_haptic/links.py) | Simulated delays per link, 5G trace replay |
 | [python/fr3_haptic/src/fr3_haptic/adapters/model_estimator_adapter.py](python/fr3_haptic/src/fr3_haptic/adapters/model_estimator_adapter.py) | Pinocchio dynamics; produces `DynModel` from live robot state |
 | [python/fr3_haptic/configs/teleop.yaml](python/fr3_haptic/configs/teleop.yaml) | Defaults; every key is a CLI flag's `dest` |
+| [python/fr3_haptic/src/fr3_haptic/games.py](python/fr3_haptic/src/fr3_haptic/games.py) | Visitor games (`--game`): rounds on the run's clock, the game window, `Referee` |
+| [python/fr3_haptic/src/fr3_haptic/demos.py](python/fr3_haptic/src/fr3_haptic/demos.py) | `fr3_demo`: demo registry (`DEMOS`), `teleop_argv`, session runner |
+| [python/fr3_haptic/src/fr3_haptic/demo_ui.py](python/fr3_haptic/src/fr3_haptic/demo_ui.py) | `fr3_demo_ui`: NiceGUI launcher (localhost); session logic in plain classes |
+| [python/fr3_haptic/src/fr3_haptic/game_scores.py](python/fr3_haptic/src/fr3_haptic/game_scores.py) | `fr3_scores`: offline game scores from the robot's side |
 | [external/adl-python/packages/pyrim/src/pyrim/core/](external/adl-python/packages/pyrim/src/pyrim/core/) | `RIM`, `RIMCalculator`, `RIMIntegrator`, `InterfaceFrame`, `DynModel` |
 
 ### Safety-relevant ordering in `fr3_teleop`
@@ -161,6 +167,14 @@ The haptic loop (device, rendering method, guards, watchdog) runs in its own ROS
 - Forces are off unless `--force`.
 - A setup that fails or is interrupted sends a freeze target and releases what it created (`_SetupUndo`); during the run, the `finally` blocks do.
 - The haptic watchdog freezes the robot when plant samples go stale (`--plant-max-age-ms`).
+
+### Visitor demos (games)
+Sessions of short games for visitors: `fr3_demo_ui` (launcher page at `http://127.0.0.1:8090`) or `fr3_demo <demo> --user <id>`; runs saved under `~/data/franka/demos/<demo>/<user>/`; scored offline with `fr3_scores`. Procedure in the README ("Demos for visitors").
+- The game window shows only the operator's side (felt force, time), never the table or the hand's height: that would give P-P the table's position. Keep it so when adding games.
+- Scores are robot-side, each robot sample matched to the action that caused it (first target of each haptic tick, as the rim-delays E6 metrics), never the felt force alone.
+- Every game run sets a floor 30 mm under the table on the commanded position (`--interface-min`), which bounds the push of any method.
+- A new demo is a `Demo` entry in `demos.py` (`base` flags, `params`, `to_flags`); the launcher and `fr3_demo` pick it up.
+- Rehearse without the robot: `experiments/rim-delays/sim_teleop.py` takes the same flags (`--game`, `--start-prompt`).
 
 ### Key tuning parameters
 - `contact_surface`: height of the physical surface on the interface axis, robot base frame; must be set for each setup (proxy methods).

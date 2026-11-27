@@ -42,7 +42,7 @@ name). Priority is command line, then YAML, then the flag's default.
 
 | Group | What it sets |
 |-------|--------------|
-| `method` | Rendering method (`zoh`, `linear`, `tdpa-zoh`, `tdpa-linear`, `proxy-rim`, `proxy-fixed-mass`), coupling stiffness `kv` and damping `dv`, `contact_surface` for the proxy methods |
+| `method` | Rendering method (`zoh`, `linear`, `tdpa-zoh`, `tdpa-linear`, `tdpa2-zoh`, `tdpa2-linear`, `proxy-god-object`, `proxy-fixed-mass`, `proxy-rim`), coupling stiffness `kv` and damping `dv`, `contact_surface` for the proxy methods |
 | `rates` | Haptic loop, robot → haptic updates, RIM model updates, haptic → robot commands |
 | `delays` | Simulated delay and jitter per link, or a recorded trace (`--delay-trace 5g` replays [data/5G-data.csv](data/5G-data.csv)) |
 | `interface` | Interface axes and the bounds on the commanded position |
@@ -59,31 +59,68 @@ name). Priority is command line, then YAML, then the flag's default.
 
 ## Demos for visitors
 
-`fr3_demo` runs a demo for one player over a list of conditions (method × round-trip delay):
-an unsaved practice run (P-P, no delay), then the conditions in a random order, the method hidden
-until each run is over. Each run waits for Enter at its prompt, and is saved under
-`~/data/franka/demos/<demo>/<user>/` (the game's rounds in `metadata.json` → `game`).
+Short games that let a visitor feel the difference between the methods under delay. A session is
+one demo for one player over a list of conditions (method × round-trip delay): an unsaved
+practice run (P-P, no delay), then the conditions in a random order, the method hidden until each
+run is over. Every run is saved under `~/data/franka/demos/<demo>/<user>/`.
 
-The launcher is a local web page (NiceGUI, `http://127.0.0.1:8090`): the demo, its parameters, the
-user id and the conditions, then Start trial / Skip / Stop per run, the run's output below. The
-session lives in the server, so reloading the page keeps it; stopping the server (Ctrl-C) quits the
-session and waits for the run to exit. Every run gets a line in `session_log.jsonl` in the user's folder.
+| Demo | The player | Scored on (offline, robot side) |
+|------|------------|---------------------------------|
+| `force-target` | per round, presses to a target force (5, 10, 15 N) and holds it 2 s; the bar is the felt force | did the robot hold the band; the robot's force while the player held the felt band |
+| `landing` | per round, on GO, touches the table as fast as possible, gently; nothing shows where the table is | time from GO to the robot's contact; its peak force |
+| `guided` | follows E6's taps and holds | E6's contact metrics (`experiments/rim-delays`) |
+
+### Running a session
+
+1. Start franka-server with `osc_controller` and Haply's Inlet service (as for `fr3_teleop`).
+2. Open the launcher: `pixi run -e humble fr3_demo_ui` (a page at `http://127.0.0.1:8090`).
+3. Pick the demo, check its parameters, type the player's id, pick the methods and delays
+   (850 ms round trip is a good default: P-P is hard, still playable).
+4. Start session. On the real robot it asks that the workspace be clear: each run first moves the
+   arm to the start, then waits. Press **START TRIAL** once the player holds the handle; the
+   game window opens beside it.
+5. After each blind run the page shows "that was: <method>, <delay>". **Stop run** stops the
+   current run safely (the robot freezes, the run is saved) and pauses the session; **Quit
+   session** ends it.
+6. Score the runs afterwards: `pixi run -e humble fr3_scores` (below).
+
+The same session without the launcher, from a terminal (Enter at each run's prompt starts it):
 
 ```bash
-pixi run -e humble fr3_demo_ui                                       # opens the page
-pixi run -e humble fr3_demo --list                                   # demos, parameters (JSON)
+pixi run -e humble fr3_demo --list                                   # demos and their parameters (JSON)
 pixi run -e humble fr3_demo force-target --user alice --methods zoh proxy-god-object proxy-rim --rtts 850
 pixi run -e humble fr3_demo landing --user bob --set rounds=5 hover_mm=60 --dry-run
 ```
 
-| Demo | The player | Score (offline, robot side) |
-|------|------------|-----------------------------|
-| `force-target` | presses to each target force (5, 10, 15 N) and holds it 2 s; the bar is the felt force | the robot's `task_force` against the target |
-| `landing` | on GO, touches the table as fast as possible, gently; nothing shows where the table is | time to contact and peak robot force |
-| `guided` | follows E6's taps and holds | E6's contact metrics |
+**Rehearse on the simulated arm** (no robot): tick *Simulated robot* in the launcher, device
+`inverse3` for a hand on the handle, or run a game directly:
 
-**Scores (offline).** `fr3_scores` scores every saved game run from what the robot did, each
-robot sample matched to the player's action that caused it (the measured command delay, as E6):
+```bash
+pixi run -e humble python experiments/rim-delays/sim_teleop.py --conf python/fr3_haptic/configs/teleop.yaml \
+    --device inverse3 --method proxy-rim --interface-axis xyz --lock-axes xy --contact-surface 0.083 \
+    --game force-target --force --seconds 60
+```
+
+### The games
+
+The game window ([games.py](src/fr3_haptic/games.py)) shows only the operator's side: the felt
+force and the time, never the table or the hand's height (that would give P-P the table's
+position). The rounds run on a fixed timeline, the same for every method and delay, stored in the
+run's `metadata.json` (`game`).
+
+- Under delay, P-P's bar also shows the drag of the lagging robot (≈ K v T) in free air: the bar
+  can be in the band while the robot is not touching. That is P-P's failure, and the score shows it.
+- A landing touch counts only as a new contact after GO: a hand resting on the table at GO must
+  lift first (the countdown says so). The score applies the same rule to the robot.
+- Every game run sets a floor 30 mm under the table on the commanded position (`max_depth_mm`),
+  which bounds how hard any method can push.
+- Only z is teleoperated (`--lock-axes xy`, a light spring centres the handle), as in E6.
+
+### Scores
+
+`fr3_scores` scores every saved game run from what the robot did, each robot sample matched to
+the player's action that caused it (the first target published from each haptic tick: the
+measured command delay, as in E6):
 
 ```bash
 pixi run -e humble fr3_scores                       # every run under ~/data/franka/demos
@@ -92,20 +129,14 @@ pixi run -e humble fr3_scores ~/data/franka/demos/landing/alice --gentle-n 15
 
 | Demo | Per round |
 |------|-----------|
-| `force-target` | `robot_held` (the robot in the band for `hold_s`), `robot_err_at_felt_hold_N` (the robot's force while the player held the band, minus the target), peak and overshoot |
-| `landing` | `robot_contact_s` (GO → the robot touches, delay included), `robot_contact_after_action_s`, peak force within 1 s, impact speed, `gentle` (peak ≤ `--gentle-n`) |
+| `force-target` | `robot_held` (the robot in the band for `hold_s`), `robot_err_at_felt_hold_N` (the robot's force while the player held the felt band, minus the target), `robot_to_band_s`, peak and overshoot |
+| `landing` | `robot_contact_s` (GO → the robot touches, delay included), `robot_contact_after_action_s` (delay excluded), peak force within 1 s, impact speed, `gentle` (peak ≤ `--gentle-n`), `robot_on_table_at_go` |
 
 It writes `rounds.csv` and `runs.csv` to `<root>/scores/` and prints the summary per demo, method
-and delay. Table force: the simulated contact force in a sim run; on the robot `-task_force_z`
-while the tool is within 2 mm of the table. A landing touch counts only as a new contact after GO
-(a hand resting on the table at GO must lift first), in the window and in the score.
-
-The game window ([games.py](src/fr3_haptic/games.py)) shows only the operator's side: the felt
-force and the time, never the table or the hand's height (that would give P-P the table's position).
-Under delay, P-P's bar also shows the drag of the lagging robot (≈ K v T) in free air: the bar can
-be in the band while the robot is not touching, which the robot's force shows. Every game run sets
-a floor 30 mm under the table on the commanded position (`max_depth_mm`), which bounds the push.
-The game also runs on the simulated arm (`experiments/rim-delays/sim_teleop.py --game ...`).
+and delay. The table force is the simulated contact force in a sim run, and on the robot
+`-task_force_z` while the tool is within 2 mm of the table (the controller's push, quasi-static).
+Expect the proxy methods' robot force a little below the felt one in contact (≈ 1–3 N): the
+robot's position gain resists sinking into the table.
 
 ## How it works
 
@@ -151,7 +182,9 @@ freezes the robot when plant samples are older than `--plant-max-age-ms`.
 
 `--save` writes `samples.mcap` and `metadata.json` to `<output-dir>/<run-name>/`
 (`data/fr3_haptic/run_<date>_<time>` by default). The metadata holds every argument, the
-controller's parameters read back after setup, the delays, and why the run stopped.
+controller's parameters read back after setup, the delays, and why the run stopped. A game run
+also has its rounds (`game`) and the player (`args.operator`); a demo session writes one line per
+run to `session_log.jsonl` in the player's folder.
 
 ```bash
 pixi run -e humble fr3_plot                # latest run in the default output dir

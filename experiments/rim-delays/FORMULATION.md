@@ -388,6 +388,17 @@ $v_p = v_l$ and $f = 0$: the damping acts only in contact, with no switch. The f
 the wall unilateral (with one plane, the clamp $n^\top f \ge 0$); without it the damper pulls the
 handle back in on a fast exit, a sticky wall.
 
+**Implementation note (2026-11-27).** The E1–E6 runs used an earlier rule: the normal velocity
+zeroed whenever the leader is inside ($v_{p,a} = 0$, moving in or out) and no force clamp. The two
+agree while pressing in (bitwise in simulation); on a fast lift the earlier one pulls the handle in
+(sim, 10 mm press, K 1000, D 70: −5.9 N at 0.1 m/s, −11.7 N at 0.2 m/s, ~50–60 ms) and the robot
+leaves the table 30–60 ms later. E6's onset, hold, overshoot and peak-force metrics are unchanged;
+its signed `eF_z_mean` reads ~0.6 N higher and `E_end_J` ~0.1–0.15 J lower with the rule above.
+The rule above is implemented on adl-python branch `feat/proxy-geometry` (with the multi-face
+geometry; `LEGACY_STICKY_CONTACT` in `haptic_teleop/methods/god_object.py` restores the earlier
+one) and reaches the experiments once that branch is merged. With scalar $K$, $D$ the force
+clamp never acts: the one-sided velocity alone removes the pull.
+
 - Robot: $x_t = \langle x_p\rangle_c$, $v_t = \langle v_p\rangle_c$, $f_{ff} = -\langle f\rangle_c$ — the operator's push, applied by the robot.
 - Links: → $x_p, v_p, f$; ← nothing. Robot state is used for monitoring only.
 

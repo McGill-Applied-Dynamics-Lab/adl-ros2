@@ -28,6 +28,14 @@ handle is ``kv · scale · force_gain`` (printed at start).
     pixi run -e humble fr3_teleop --conf python/fr3_haptic/configs/teleop.yaml --method linear --force
     pixi run -e humble fr3_teleop --conf python/fr3_haptic/configs/teleop.yaml --model-update-hz 1000 --save
 
+An operator window can run beside the haptic loop, in its own process, reading only the haptic
+side: ``--guide`` (a reference height to follow, for E6's contact runs; ``guide.py``) or
+``--game force-target|landing`` (a visitor game: rounds on the run's clock, the felt force,
+never the table; ``games.py``), one at a time. ``--start-prompt`` waits for Enter (``s`` skips,
+``q`` or a closed stdin quits) once the robot is at the start; ``--operator`` names the player.
+Visitor sessions are run by ``fr3_demo`` / ``fr3_demo_ui`` (``demos.py``, ``demo_ui.py``) and
+scored offline by ``fr3_scores`` (``game_scores.py``).
+
 Needs the colcon overlay sourced (``arm_client``), franka-server running with
 ``osc_controller``, and Haply's Inlet service.
 """
