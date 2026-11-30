@@ -12,19 +12,19 @@
 objects:
   cube:
     xy: [0.575, 0.0]
-    size: 0.05
+    size: 0.036
     top: 0.205
     shape: box
     grasps:
-      - {name: center_d20, depth: 0.02}
-      - {name: center_d30, depth: 0.03}
-      - {name: center_d52, depth: 0.052}
-      - {name: lateral_d20, depth: 0.020, lateral: 0.025}
-      - {name: lateral_d30, depth: 0.03, lateral: 0.025}
-      - {name: lateral_d52, depth: 0.052, lateral: 0.025}
-      - {name: lateral2_d20, depth: 0.020, lateral: -0.025}
-      - {name: lateral2_d30, depth: 0.03, lateral: -0.025}
-      - {name: lateral2_d52, depth: 0.052, lateral: -0.025}
+      # - {name: center_d20, depth: 0.02}
+      # - {name: center_d30, depth: 0.03}
+      - {name: center_d6, depth: 0.06}
+      # - {name: lateral_d20, depth: 0.020, lateral: 0.025}
+      # - {name: lateral_d30, depth: 0.03, lateral: 0.025}
+      # - {name: lateral_d60, depth: 0.06, lateral: 0.025}
+      # - {name: lateral2_d20, depth: 0.020, lateral: -0.025}
+      # - {name: lateral2_d30, depth: 0.03, lateral: -0.025}
+      # - {name: lateral2_d60, depth: 0.06, lateral: -0.025}
   # cylinder:             # an example: uncomment, measure, then --object cylinder
   #   xy: [0.55, 0.0]
   #   size: 0.04
@@ -46,8 +46,10 @@ blind:                  # BlindConfig (wg_gripper_demo_blind.py): every field ca
   descend_speed: 0.02   # from above the object down to the grasp depth
   clearance: 0.03       # above the object's top between grasps
   grasp_speed: 0.01     # closing on the object
-  grasp_force: 2.0     # N, held on the object
-  grasp_epsilon: 0.01   # the grasp succeeds if the fingers stop within this of the object's width
+  grasp_force: 5.0     # N, held on the object
+  grasp_epsilon: 0.015   # the grasp succeeds if the fingers stop within this of the object's width
+  grasp_mode: move     # grasp: force grasp (closes until grasp_force; size only judges success); move: closes to size - squeeze
+  squeeze: 0.006        # grasp_mode move: how far under the object's size the fingers go (bounded deformation)
   hold_s: 2.0
   start_quiet_s: 2.0    # quiet window at the start (gripper open, in the air)
   quiet_s: 1.0          # quiet window above each grasp: backgrounds for the offline processing

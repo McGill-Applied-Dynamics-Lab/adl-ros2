@@ -149,6 +149,19 @@ def test_blind_sequence(grasper):
     assert gripper.value == pytest.approx(0.08)  # Released
 
 
+def test_move_mode_closes_to_the_width_minus_the_squeeze(grasper):
+    g, robot, gripper, events, touch = grasper
+    g.cfg = replace(FAST, grasp_mode="move", squeeze=0.003)
+    trials = g.run((Grasp("center", depth=0.02), Grasp("edges", depth=0.02, yaw_deg=45.0)), repetitions=1)
+    assert [t.status for t in trials] == ["ok", "ok"] and gripper.grasps == []  # The move action, not the grasp
+    assert trials[0].close_target == pytest.approx(0.047) and trials[0].grasped_width == pytest.approx(0.047)
+    assert trials[1].close_target == pytest.approx(0.05 * np.sqrt(2) - 0.003)
+    close = [d for p, d in events.events if p == "grasp_close"]
+    assert close[0]["mode"] == "move" and close[0]["target"] == pytest.approx(0.047)
+    with pytest.raises(ValueError, match="grasp_mode"):
+        BlindConfig(grasp_mode="pinch")
+
+
 def test_blind_needs_the_object_top():
     pytest.importorskip("arm_client.robot")
     with pytest.raises(ValueError, match="objects.cube.top is not set"):

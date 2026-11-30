@@ -70,6 +70,7 @@ from wg_gripper_demo import (
 )
 
 SHAPES = ("box", "round")
+GRASP_MODES = ("grasp", "move")
 
 
 @dataclass(frozen=True)
@@ -111,11 +112,19 @@ class BlindConfig:
     grasp_speed: float = 0.01  # Closing on the object
     grasp_force: float = 20.0  # N, held once the fingers stop on the object
     grasp_epsilon: float = 0.01  # The grasp succeeds if the fingers stop within this of the object's width
+    # "grasp": the gripper's force grasp (closes until it pushes with grasp_force; the width only judges success).
+    # "move": a position-controlled close to the object's width - squeeze (the fingers stop there: a bounded squeeze)
+    grasp_mode: str = "grasp"
+    squeeze: float = 0.002  # grasp_mode move: how far under the object's width the fingers go [m]
     hold_s: float = 2.0  # Grasped
 
     start_quiet_s: float = 2.0  # At the start, gripper open in the air: a background
     quiet_s: float = 1.0  # Above each grasp, gripper open, not moving: a background
     record_background: bool = True  # Also record a background (live plot, sensor/background) in each quiet window
+
+    def __post_init__(self):
+        if self.grasp_mode not in GRASP_MODES:
+            raise ValueError(f"blind.grasp_mode must be one of {GRASP_MODES}, not {self.grasp_mode!r}")
 
     gripper_timeout_s: float = 15.0  # A gripper action (open, grasp) longer than this fails
     server_timeout_s: float = 1.0  # franka-server lost: its state streams quiet this long (server_watch.py)
@@ -198,6 +207,7 @@ class BlindTrial:
     status: str = "started"
     grasped: bool | None = None  # The grasp action's result
     grasped_width: float | None = None  # m, gripper width once grasped
+    close_target: float | None = None  # m, grasp_mode move: the width closed to (object width - squeeze)
     t_quiet: tuple | None = None  # (start, end) CLOCK_MONOTONIC [s] of the quiet window above the grasp
     t_close: float | None = None  # The grasp command
     t_closed: float | None = None  # The grasp action's end (fingers on the object, or the miss)
@@ -314,30 +324,51 @@ class BlindGrasper:
         self.event("grasp_down", f"Down to z = {trial.position[2]:.4f} m ({grasp.depth * 1e3:.0f} mm under the top)")
         self._move(trial.position, orientation, speed=cfg.descend_speed)
 
-        self.event(
-            "grasp_close",
-            f"Grasping {trial.object_width * 1e3:.1f} mm at {cfg.grasp_speed * 1e3:.0f} mm/s, {cfg.grasp_force:g} N",
-            width=trial.object_width,
-            speed=cfg.grasp_speed,
-            force=cfg.grasp_force,
-        )
-        trial.t_close = time.monotonic()
-        future = self.gripper.grasp(
-            trial.object_width,
-            force=cfg.grasp_force,
-            speed=cfg.grasp_speed,
-            epsilon_inner=cfg.grasp_epsilon,
-            epsilon_outer=cfg.grasp_epsilon,
-            block=False,
-        )
-        trial.grasped = self._gripper_wait(future, "grasp")  # A miss only if the server is still there
+        if cfg.grasp_mode == "move":  # Position-controlled: the fingers stop at the target, a bounded squeeze
+            target = float(np.clip(trial.object_width - cfg.squeeze, self.gripper.min_width, self.gripper.max_width))
+            trial.close_target = target
+            self.event(
+                "grasp_close",
+                f"Closing to {target * 1e3:.1f} mm ({cfg.squeeze * 1e3:.1f} mm under {trial.object_width * 1e3:.1f}) "
+                f"at {cfg.grasp_speed * 1e3:.0f} mm/s",
+                width=trial.object_width,
+                target=target,
+                speed=cfg.grasp_speed,
+                mode="move",
+            )
+            trial.t_close = time.monotonic()
+            future = self.gripper.set_target(target, speed=cfg.grasp_speed, block=False)
+            trial.grasped = self._gripper_wait(future, "close")  # False: the fingers did not reach the target
+        else:
+            self.event(
+                "grasp_close",
+                f"Grasping {trial.object_width * 1e3:.1f} mm at {cfg.grasp_speed * 1e3:.0f} mm/s, {cfg.grasp_force:g} N",
+                width=trial.object_width,
+                speed=cfg.grasp_speed,
+                force=cfg.grasp_force,
+                mode="grasp",
+            )
+            trial.t_close = time.monotonic()
+            future = self.gripper.grasp(
+                trial.object_width,
+                force=cfg.grasp_force,
+                speed=cfg.grasp_speed,
+                epsilon_inner=cfg.grasp_epsilon,
+                epsilon_outer=cfg.grasp_epsilon,
+                block=False,
+            )
+            trial.grasped = self._gripper_wait(future, "grasp")  # A miss only if the server is still there
         trial.t_closed = time.monotonic()
         time.sleep(0.15)  # A fresh gripper joint state (15 Hz)
         trial.grasped_width = self._width()
         width_text = "?" if trial.grasped_width is None else f"{trial.grasped_width * 1e3:.1f} mm"
+        if cfg.grasp_mode == "move":
+            message = f"Closed to {width_text}" if trial.grasped else f"Blocked before the target: width {width_text}"
+        else:
+            message = f"{'Grasped' if trial.grasped else 'Missed (no object within the tolerance)'}: width {width_text}"
         self.event(
             "grasped" if trial.grasped else "missed",
-            f"{'Grasped' if trial.grasped else 'Missed (no object within the tolerance)'}: width {width_text}",
+            message,
             grasped=trial.grasped,
             width=trial.grasped_width,
         )
