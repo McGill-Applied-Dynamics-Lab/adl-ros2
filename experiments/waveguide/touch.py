@@ -7,8 +7,9 @@ that stream into `TouchFrame`s, and keeps the latest one for the demo loop.
 Sources:
 - `TeensyTouchSource`: the Teensy running the hole detection itself (TEENSY_BLUETOOTH firmware, `wg_helpers`
   Bluetooth section), over BLE (HC-08) or a serial port. One or two holes per frame ("multi" method)
-- `PywgTouchSource`: the Teensy's on-board nonneg fit (TEENSY_BLUETOOTH_V2 firmware) through pywg, over its USB port:
-  an amplitude for every hole (1 = a calibration press), and the raw frame of every cycle for recording
+- `PywgTouchSource`: the nonneg fit through pywg, over the Teensy's USB port (TEENSY_BLUETOOTH_V2 firmware): an
+  amplitude for every hole (1 = a calibration press), and the raw frame of every cycle for recording. The fit runs on
+  the Teensy, or on the PC from the raw frames (`PywgConfig.processing`, --processing pc)
 - `TerminalTouchSource`: covered holes typed in the terminal, to test without the waveguide
 
 Nothing here imports ROS.
@@ -16,6 +17,7 @@ Nothing here imports ROS.
 Standalone, prints what the Teensy reports (the BLE counterpart of sensor.py's default mode):
     pixi run -e wg python experiments/waveguide/touch.py --sensor-calibration calibration/<file>.npz
     pixi run -e wg python experiments/waveguide/touch.py --input pywg      # V2, USB, default gripper calibration
+    pixi run -e wg python experiments/waveguide/touch.py --input pywg --processing pc --phase-deg 20
     pixi run -e wg python experiments/waveguide/touch.py --input terminal
 """
 
@@ -256,25 +258,47 @@ def teensy_config(args: argparse.Namespace, default: TeensyConfig = TeensyConfig
 
 # --- pywg (V2 firmware, nonneg, over USB) ---
 WAVEGUIDE_REPO = Path(__file__).resolve().parents[2] / "external" / "WAVEGUIDE_HOLES_PROJECT"
+CAL_FOLDER = Path("/usr/local/data/csirois/git/WAVEGUIDE_HOLES_PROJECT-pywg/sensors/calibration")
 
 
 @dataclass(frozen=True)
 class PywgConfig:
-    """On-board nonneg detection (TEENSY_BLUETOOTH_V2 firmware) through pywg, over the Teensy's USB port.
+    """nonneg detection through pywg, over the Teensy's USB port (TEENSY_BLUETOOTH_V2 firmware).
 
     USB carries the commands, the MAP packets and the raw frame of every cycle (`PywgListener.raw_frame`). Bluetooth
     is not used: with SAMPLING_MODE 1-3 (interrupts off while sampling) the HC-08 loses bytes.
+
+    `processing`: where the fit that gives the frames runs. "teensy": on board (MAP packets). "pc":
+    `pywg.online.OnlineEstimator` (as `wg live --processing pc`) on the raw frames, against a background recorded from
+    them, so every parameter can be changed here; the Teensy's
+    maps are still recorded beside it if `teensy_maps`. Without them nothing is sent to the Teensy (no upload): the raw
+    frames come as long as the port is open.
     """
 
     port: str = "auto"  # The Teensy's USB serial port; "auto": the only Teensy, or the one sending frames
     # pywg.calibrate() .npz with template_re / template_im (V2), for this waveguide and set-up
-    calibration_path: Path = WAVEGUIDE_REPO / "sensors" / "calibration" / "gripper_18-23_19-11-2026.npz"
+    calibration_path: Path = CAL_FOLDER / "gripper_25-11.npz"
     upload: bool = True  # Over USB an upload takes seconds: always send it, so the Teensy holds this calibration
     phase_deg: float | None = None  # nonneg phase tolerance [deg]; None: pywg.NONNEG_PHASE_DEG
     threshold: float | None = None  # A hole is covered above this amplitude (1 = calibration press); None: pywg's
     average: int = 1  # Cycles averaged per MAP (1: one per cycle, ~20/s)
     background_cycles: int = 10  # Cycles averaged for each background, nothing covered
     link_timeout_s: float = 10.0
+    processing: str = "teensy"  # "teensy" or "pc" (see above)
+    teensy_maps: bool = True  # processing "pc": also run the Teensy's fit and record its maps (to compare)
+
+    def __post_init__(self):
+        if self.processing not in PROCESSING:
+            raise ValueError(f"processing must be one of {PROCESSING}, not {self.processing!r}")
+        object.__setattr__(self, "calibration_path", Path(self.calibration_path))
+
+    @property
+    def uses_teensy(self) -> bool:
+        """Whether the Teensy is set up (upload, method, stream) and its maps read."""
+        return self.processing == "teensy" or self.teensy_maps
+
+
+PROCESSING = ("teensy", "pc")
 
 
 def ordered_usb_link(port: str):
@@ -301,13 +325,19 @@ class PywgListener:
 
     def raw_frame(self, t_mono: float, index: int, samples) -> None: ...
 
-    def map(self, t_mono: float, packet: dict, raw_index: int | None, covered: list[int]) -> None: ...
+    def map(self, t_mono: float, packet: dict, raw_index: int | None, covered: list[int]) -> None:
+        """A Teensy MAP packet."""
 
-    def background(self, t_mono: float, reason: str, cycles: int, samples) -> None: ...
+    def pc_map(self, t_mono: float, result: dict, raw_index: int, covered: list[int]) -> None:
+        """processing "pc": the `pywg.estimate` result of the frame `raw_index` (the last of the averaged ones)."""
+
+    def background(self, t_mono: float, reason: str, cycles: int, samples, source: str = "teensy") -> None:
+        """A background recorded: on the Teensy (`source` "teensy", None if not read back) or from the raw frames
+        ("pc")."""
 
 
 class PywgTouchSource(_ThreadedSource):
-    """Hole amplitudes from the Teensy's on-board nonneg fit (V2 firmware), with pywg over USB.
+    """Hole amplitudes from the nonneg fit, on the Teensy (V2 firmware) or on the PC (`PywgConfig.processing`).
 
     `start()` (blocking, a few seconds) opens the port, uploads the calibration, records the background (nothing must
     touch the waveguide then) and starts the MAP stream. `record_background()` records it again later, e.g. once the
@@ -315,6 +345,7 @@ class PywgTouchSource(_ThreadedSource):
     """
 
     POLL_S = 0.01  # The reader checks the stop event at least this often
+    BACKGROUND_TIMEOUT_S = 5.0  # processing "pc": the background's raw frames must come within this
 
     def __init__(self, cfg: PywgConfig = PywgConfig(), listener: PywgListener | None = None, link_factory=None):
         """`link_factory(port)`: the link to the Teensy (default `ordered_usb_link`; tests give a fake one)."""
@@ -328,6 +359,13 @@ class PywgTouchSource(_ThreadedSource):
         self.threshold = 0.0
         self.n_raw = self.n_maps = 0
         self._recent_raw: list[tuple[int, int]] = []  # (rx, index) of the last raw frames
+        self.phase_deg = 0.0
+        self.estimator = None  # processing "pc": a pywg.online.OnlineEstimator, fed by the reader thread
+
+    @property
+    def pc_background(self):
+        """processing "pc": the background the fit uses (None before the first)."""
+        return None if self.estimator is None else self.estimator.background
 
     def start(self) -> None:
         import pywg  # Not at the top: scipy and pyserial, only needed with the Teensy
@@ -339,7 +377,14 @@ class PywgTouchSource(_ThreadedSource):
         self.hole_ids = tuple(int(i) for i in self.cal["hole_ids"])
         self.hole_cm = {int(i): float(d) for i, d in zip(self.cal["hole_ids"], self.cal["hole_cm"])}
         self.threshold = pywg.NONNEG_THRESHOLD if cfg.threshold is None else cfg.threshold
-        phase_deg = pywg.NONNEG_PHASE_DEG if cfg.phase_deg is None else cfg.phase_deg
+        self.phase_deg = phase_deg = pywg.NONNEG_PHASE_DEG if cfg.phase_deg is None else cfg.phase_deg
+        if cfg.processing == "pc":
+            from pywg.online import OnlineEstimator
+
+            self.estimator = OnlineEstimator(
+                self.cal, phase_deg=phase_deg, threshold=self.threshold, average=cfg.average,
+                background_cycles=cfg.background_cycles,
+            )
 
         print(f"Opening the Teensy's USB port ({cfg.port})...")
         self._link = (self._link_factory or ordered_usb_link)(cfg.port)
@@ -347,38 +392,51 @@ class PywgTouchSource(_ThreadedSource):
             self._link.start(timeout=cfg.link_timeout_s)
         except TimeoutError as e:
             raise RuntimeError(f"{e}: {self._link.error or 'no details'}") from None
-        self._teensy = pywg.TeensyController(self._link)
-        self._teensy.stream(False)  # Still streaming from a previous run
-        if self._teensy.detect_firmware() != 2:
-            raise RuntimeError("The Teensy runs the version 1 firmware: nonneg needs TEENSY_BLUETOOTH_V2")
-        status = self._teensy.status()
-        if cfg.upload or not (status["config_ok"] and status["templates_ok"]):
-            print(f"Uploading the calibration {cfg.calibration_path.name}...")
-            self._teensy.upload_calibration(self.cal)
-        else:
-            print("Keeping the Teensy's calibration (--no-upload): it must be this one")
-        self._teensy.set_nonneg(phase_deg=phase_deg)
-        self._teensy.set_method("nonneg")
-        self._teensy.set_average(cfg.average)
+        if cfg.uses_teensy:
+            self._teensy = pywg.TeensyController(self._link)
+            self._teensy.stream(False)  # Still streaming from a previous run
+            if self._teensy.detect_firmware() != 2:
+                raise RuntimeError("The Teensy runs the version 1 firmware: nonneg needs TEENSY_BLUETOOTH_V2")
+            status = self._teensy.status()
+            if cfg.upload or not (status["config_ok"] and status["templates_ok"]):
+                print(f"Uploading the calibration {cfg.calibration_path.name}...")
+                self._teensy.upload_calibration(self.cal)
+            else:
+                print("Keeping the Teensy's calibration (--no-upload): it must be this one")
+            self._teensy.set_nonneg(phase_deg=phase_deg)
+            self._teensy.set_method("nonneg")
+            self._teensy.set_average(cfg.average)
         self.listener.calibration(cfg, self.cal)
+        super().start()  # The reader: a "pc" background is made of the raw frames it reads
         self.record_background("start")
-        self._teensy.stream(True)
-        print(f"Teensy streaming (nonneg, phase +-{phase_deg:g} deg, {cfg.average} cycle(s) per map)")
-        super().start()
+        if cfg.uses_teensy:
+            self._teensy.stream(True)
+        where = "on the PC" if cfg.processing == "pc" else "on the Teensy"
+        also = " (and the Teensy's maps, recorded)" if cfg.processing == "pc" and cfg.teensy_maps else ""
+        print(f"nonneg {where}{also}: phase +-{phase_deg:g} deg, {cfg.average} cycle(s) per result")
 
     def record_background(self, reason: str = "") -> None:
-        """Records the background on the Teensy (blocking, ~`background_cycles` cycles): nothing must touch the
-        waveguide. The stream pauses meanwhile. The listener gets the Teensy's background (None if not received)."""
+        """Records the background (blocking, ~`background_cycles` cycles): nothing must touch the waveguide. On the
+        Teensy (its stream pauses meanwhile) and, with processing "pc", from the next raw frames; the listener gets
+        each (the Teensy's: None if not read back)."""
         cycles = self.cfg.background_cycles
         print(f"Recording the background ({cycles} cycles, {reason or 'now'}): don't touch the waveguide")
-        self._teensy.record_background(cycles)
-        try:
-            raw = self._teensy.request_raw(kind="background", timeout=2.0)[0]
-            samples = raw["samples"].astype(float) / max(int(raw.get("n_averaged", cycles)), 1)
-        except (TimeoutError, RuntimeError) as e:
-            print(f"Could not read the background back: {e}")
-            samples = None
-        self.listener.background(time.monotonic(), reason, cycles, samples)
+        pc = self.estimator is not None
+        if pc:
+            self.estimator.record_background(cycles)  # From the next raw frames, which the reader thread feeds it
+        if self._teensy is not None:
+            self._teensy.record_background(cycles)
+            try:
+                raw = self._teensy.request_raw(kind="background", timeout=2.0)[0]
+                samples = raw["samples"].astype(float) / max(int(raw.get("n_averaged", cycles)), 1)
+            except (TimeoutError, RuntimeError) as e:
+                print(f"Could not read the Teensy's background back: {e}")
+                samples = None
+            self.listener.background(time.monotonic(), reason, cycles, samples, source="teensy")
+        if pc:
+            if not self.estimator.wait_background(self.BACKGROUND_TIMEOUT_S):
+                raise RuntimeError(f"No raw frames from the Teensy for the background in {self.BACKGROUND_TIMEOUT_S} s")
+            self.listener.background(time.monotonic(), reason, cycles, self.pc_background, source="pc")
 
     RECENT_RAW = 64  # Raw frames kept to find a map's frame
 
@@ -388,12 +446,38 @@ class PywgTouchSource(_ThreadedSource):
         received = item.get("received")
         return time.monotonic() if received is None else time.monotonic() - (time.time() - received)
 
-    def _drain_raw(self) -> None:
-        while (item := self._link.get("frame", timeout=0)) is not None:
-            self._recent_raw.append((item.get("rx", self.n_raw), self.n_raw))
-            self.listener.raw_frame(self._received(item), self.n_raw, item["samples"])
+    def _drain_raw(self, first: dict | None = None) -> None:
+        """Every raw frame queued (after `first`, already taken from the queue): recorded and, with processing "pc",
+        fitted (or added to the background being collected)."""
+        item = first if first is not None else self._link.get("frame", timeout=0)
+        while item is not None:
+            t, index = self._received(item), self.n_raw
+            self._recent_raw.append((item.get("rx", index), index))
+            self.listener.raw_frame(t, index, item["samples"])
             self.n_raw += 1
+            if self.estimator is not None:
+                self._pc_frame(t, index, item["samples"])
+            item = self._link.get("frame", timeout=0)
         del self._recent_raw[: -self.RECENT_RAW]
+
+    def _pc_frame(self, t: float, index: int, samples) -> None:
+        """processing "pc": a raw frame into the OnlineEstimator (a result every `average` frames, once there is a
+        background)."""
+        result = self.estimator.feed(samples)
+        if result is None:
+            return
+        amplitudes = tuple(float(a) for a in result["amplitudes"])
+        holes = self._holes(amplitudes)
+        self._publish(TouchFrame(holes, t=t, amplitudes=amplitudes, hole_ids=self.hole_ids))
+        self.listener.pc_map(t, result, index, [h.idx for h in holes])
+
+    def _holes(self, amplitudes) -> tuple[HoleTouch, ...]:
+        """The covered holes: amplitude above the threshold."""
+        return tuple(
+            HoleTouch(i, self.hole_cm.get(i, float("nan")), a)
+            for i, a in zip(self.hole_ids, amplitudes)
+            if a > self.threshold
+        )
 
     def _raw_index(self, packet: dict) -> int | None:
         """Each cycle sends its raw frame, then its map: the map's frame is the last one received before it."""
@@ -403,23 +487,28 @@ class PywgTouchSource(_ThreadedSource):
         return before[-1] if before else None
 
     def _run(self) -> None:
+        pc = self.cfg.processing == "pc"
         while not self._stop.is_set():
+            if pc:  # Driven by the raw frames; the Teensy's maps (if any) only recorded
+                self._drain_raw(self._link.get("frame", timeout=self.POLL_S))
+                while (packet := self._link.get("map", timeout=0)) is not None:
+                    self._teensy_map(packet, publish=False)
+                continue
             self._drain_raw()
             packet = self._link.get("map", timeout=self.POLL_S)
             if packet is None:
                 continue
-            t = self._received(packet)
             self._drain_raw()  # The map's frame, if it was queued after the drain above
-            amplitudes = tuple(float(a) for a in packet["amplitudes"])
-            holes = tuple(
-                HoleTouch(i, self.hole_cm.get(i, float("nan")), a)
-                for i, a in zip(self.hole_ids, amplitudes)
-                if a > self.threshold
-            )
-            covered = [h.idx for h in holes]
+            self._teensy_map(packet, publish=True)
+
+    def _teensy_map(self, packet: dict, publish: bool) -> None:
+        t = self._received(packet)
+        amplitudes = tuple(float(a) for a in packet["amplitudes"])
+        holes = self._holes(amplitudes)
+        if publish:
             self._publish(TouchFrame(holes, t=t, amplitudes=amplitudes, hole_ids=self.hole_ids))
-            self.listener.map(t, packet, self._raw_index(packet), covered)
-            self.n_maps += 1
+        self.listener.map(t, packet, self._raw_index(packet), [h.idx for h in holes])
+        self.n_maps += 1
 
     def close(self) -> None:
         super().close()
@@ -427,10 +516,11 @@ class PywgTouchSource(_ThreadedSource):
             self._thread.join(timeout=1.0)  # The last frames reach the listener before the stream stops
         if self._link is None:
             return
-        try:
-            self._teensy.stream(False)
-        except (TimeoutError, RuntimeError) as e:
-            print(f"Could not stop the Teensy stream: {e}")
+        if self._teensy is not None:
+            try:
+                self._teensy.stream(False)
+            except (TimeoutError, RuntimeError) as e:
+                print(f"Could not stop the Teensy stream: {e}")
         self._link.stop()
 
 
@@ -444,7 +534,10 @@ def add_pywg_args(parser: argparse.ArgumentParser, default: PywgConfig = PywgCon
     group.add_argument("--no-upload", action="store_true", help="keep the calibration the Teensy holds")
     group.add_argument("--phase-deg", type=float, default=default.phase_deg, help="nonneg phase tolerance [deg]")
     group.add_argument(
-        "--threshold", type=float, default=default.threshold, help="covered above this amplitude (1 = calibration press)"
+        "--threshold",
+        type=float,
+        default=default.threshold,
+        help="covered above this amplitude (1 = calibration press)",
     )
     group.add_argument(
         "--average",
@@ -452,19 +545,35 @@ def add_pywg_args(parser: argparse.ArgumentParser, default: PywgConfig = PywgCon
         default=default.average,
         choices=range(1, 33),
         metavar="{1..32}",
-        help=f"cycles averaged per map on the Teensy (default: {default.average})",
+        help=f"cycles averaged per result (default: {default.average})",
+    )
+    group.add_argument(
+        "--background-cycles", type=int, default=default.background_cycles, help="cycles averaged for a background"
+    )
+    group.add_argument(
+        "--processing",
+        choices=PROCESSING,
+        default=default.processing,
+        help=f"where the fit runs: on the Teensy, or on the PC from the raw frames (default: {default.processing})",
+    )
+    group.add_argument(
+        "--no-teensy-maps", action="store_true", help="--processing pc: do not run the Teensy's fit beside it"
     )
 
 
 def pywg_config(args: argparse.Namespace, default: PywgConfig = PywgConfig()) -> PywgConfig:
+    """The `PywgConfig` of the options of `add_pywg_args` (made with the same `default`, e.g. from a config file)."""
     return replace(
         default,
         port=args.port,
         calibration_path=args.sensor_calibration,
-        upload=not args.no_upload,
+        upload=default.upload and not args.no_upload,
         phase_deg=args.phase_deg,
         threshold=args.threshold,
         average=args.average,
+        background_cycles=args.background_cycles,
+        processing=args.processing,
+        teensy_maps=default.teensy_maps and not args.no_teensy_maps,
     )
 
 
@@ -544,10 +653,14 @@ class TerminalTouchSource(_ThreadedSource):
 
 
 def main():
+    inputs = ["teensy", "pywg", "terminal"]
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--input", choices=["teensy", "pywg", "terminal"], default="teensy")
-    # The two Teensy sources have options of the same names (--port, ...): only those of the chosen one
-    chosen, _ = parser.parse_known_args()
+    parser.add_argument("--input", choices=inputs, default="teensy")
+    # The two Teensy sources have options of the same names (--port, ...): only those of the chosen one. Read
+    # --input first with a parser without -h, so that --help lists them
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--input", choices=inputs, default="teensy")
+    chosen, _ = pre.parse_known_args()
     if chosen.input == "pywg":
         add_pywg_args(parser)
     else:
@@ -574,7 +687,9 @@ def main():
                 last, n_frames = frame, n_frames + 1
                 if frame.covered != shown:
                     shown = frame.covered
-                    holes = ", ".join(f"{h.idx} ({h.distance_cm:.1f} cm, amplitude {h.amplitude:.2f})" for h in frame.holes)
+                    holes = ", ".join(
+                        f"{h.idx} ({h.distance_cm:.1f} cm, amplitude {h.amplitude:.2f})" for h in frame.holes
+                    )
                     print(f"[{frame.t:.2f}] {holes or 'nothing covered'}")
             if args.input != "terminal" and time.monotonic() - t_rate >= 1.0:
                 print(f"  {n_frames / (time.monotonic() - t_rate):.1f} results/s")

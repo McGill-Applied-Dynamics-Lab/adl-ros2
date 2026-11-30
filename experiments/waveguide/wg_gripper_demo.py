@@ -23,6 +23,12 @@ it stops at most one step (1 mm) past the contact. The cube top found this way a
     pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --repetitions 1 --grasps center_d15 edges_d15
     pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --surface-only     # step 1-2 only
     pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --live-plot        # amplitudes while it runs
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --config configs/gripper_demo.yaml
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --processing pc    # the fit on the PC
+
+Settings: the defaults below, then a YAML file (`--config`, sections `cube`, `repetitions`, `grasps`, `demo` and
+`sensor`, see configs/gripper_demo.yaml and `DemoSettings`), then the command line options. `--dump-config` prints
+the result as YAML (a starting point for a file); a recorded run keeps it, and a copy of the file.
     pixi run -e wg python experiments/waveguide/touch.py --input pywg                 # check the sensor first
 
 Without the sensor (`--input terminal`, to test the arm and the gripper), contacts are typed in the terminal: a tap
@@ -38,25 +44,46 @@ import json
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 import numpy as np
 from scipy.spatial.transform import Rotation
-from touch import PywgTouchSource, TerminalTouchSource, TouchFrame, TouchSource, add_pywg_args, pywg_config
+from touch import (
+    PywgConfig,
+    PywgTouchSource,
+    TerminalTouchSource,
+    TouchFrame,
+    TouchSource,
+    add_pywg_args,
+    pywg_config,
+)
 
 # --- Update for the set-up
-CUBE_XY = np.array([0.45, 0.0])  # m, base frame: the cube's centre. TODO: measure
-CUBE_SIZE = 0.040  # m, side of the cube (faces aligned with the fingers at yaw 0). TODO: measure
+CUBE_XY = np.array([0.55, 0.0])  # m, base frame: the cube's centre.
+CUBE_SIZE = 0.050  # m, side of the cube (faces aligned with the fingers at yaw 0). TODO: measure
 # m, end-effector z expected when the closed fingertips touch the cube top: the surface search starts
 # `search_above` above it and gives up `search_below` under it. TODO: measure (jog down to the cube)
-CUBE_TOP_GUESS = 0.10
+CUBE_TOP_GUESS = 0.21
 REPETITIONS = 3  # Rounds over GRASPS
 
 BOTTOM_HOLES = frozenset(range(11, 20))  # On the fingertips: the surface contact
 FACE_HOLES = frozenset(range(1, 11)) | frozenset(range(20, 30))  # On the inner faces of the fingers
 TERMINAL_ALIASES = {"bottom": (15,), "face": (5, 25)}  # --input terminal: names for the contacts to type
 MIN_Z = 0.05  # m, fr3_pose_controller workspace.min z (configs/controllers/fr3_pose/default.yaml): goals are clipped
+
+
+@dataclass(frozen=True)
+class Cube:
+    """The cube (`cube` section of a config file)."""
+
+    xy: tuple[float, float] = tuple(float(v) for v in CUBE_XY)  # m, base frame: its centre
+    size: float = CUBE_SIZE  # m, side (faces aligned with the fingers at yaw 0)
+    # m, end-effector z expected when the closed fingertips touch its top (see CUBE_TOP_GUESS)
+    top_guess: float = CUBE_TOP_GUESS
+
+
+CUBE = Cube()
 
 
 @dataclass(frozen=True)
@@ -71,11 +98,11 @@ class Grasp:
 
 GRASPS = (
     # The cube's top edge at different heights along the finger faces
-    Grasp("center_d5", depth=0.005),
-    Grasp("center_d15", depth=0.015),
-    Grasp("center_d25", depth=0.025),
+    Grasp("center_d5", depth=0.02),
+    Grasp("center_d15", depth=0.03),
+    Grasp("center_d25", depth=0.05),
     # Fingers on two vertical edges of the cube: line contacts
-    Grasp("edges_d15", depth=0.015, yaw_deg=45.0),
+    # Grasp("edges_d15", depth=0.015, yaw_deg=45.0),
     # Half the finger width past the cube: a vertical face edge across each finger
     Grasp("lateral_d15", depth=0.015, lateral=CUBE_SIZE / 2),
 )
@@ -99,8 +126,8 @@ class GripperDemoConfig:
     open_width: float = 0.08  # m (clipped to the gripper's maximum)
     fast_margin: float = 0.008  # m, fast close to the cube width + this
     fast_speed: float = 0.05  # m/s
-    contact_speed: float = 0.005  # m/s, closing until the contact
-    contact_overtravel: float = 0.010  # m, no contact this far under the cube width: the grasp fails
+    contact_speed: float = 0.01  # m/s, closing until the contact default: 0.005
+    contact_overtravel: float = 0.020  # m, no contact this far under the cube width: the grasp fails
     squeeze_mm: float = 1.0  # Closing after the contact
     squeeze_speed: float = 0.002  # m/s
     hold_s: float = 2.0  # Squeezed
@@ -223,9 +250,9 @@ class CubeExplorer:
     """The sequence of the module docstring. `recorder` (recording.GripperRecorder or None) gets the events and
     trials."""
 
-    def __init__(self, robot, gripper, touch: TouchSource, cfg: GripperDemoConfig = CFG, recorder=None):
+    def __init__(self, robot, gripper, touch: TouchSource, cfg: GripperDemoConfig = CFG, recorder=None, cube: Cube = CUBE):
         self.robot, self.gripper, self.touch, self.cfg = robot, gripper, touch, cfg
-        self.recorder = recorder
+        self.recorder, self.cube = recorder, cube
         self.mover = PoseMover(robot, cfg) if robot is not None else None
         self.top_z: float | None = None
         self.start_orientation: Rotation | None = None
@@ -363,16 +390,19 @@ class CubeExplorer:
     def find_top(self) -> float:
         """Steps down with the gripper closed until a bottom hole is covered; returns the end-effector z then [m]."""
         cfg = self.cfg
+        # Open, then to the start pose, then close: closing first could close on the cube
+        self.event("surface_open", "Opening the gripper")
+        self._gripper_to(cfg.open_width, cfg.fast_speed)
+        start = np.array([*self.cube.xy, self.cube.top_guess + cfg.search_above])
+        self.event("surface_above", f"Above the cube at {np.round(start, 3)} (gripper open)", position=start)
+        self.mover.move(start, self.start_orientation)
         self.event("surface_close", "Closing the gripper for the surface search")
         self._gripper_to(cfg.closed_width, cfg.fast_speed)
-        start = np.array([*CUBE_XY, CUBE_TOP_GUESS + cfg.search_above])
-        self.event("surface_above", f"Above the cube at {np.round(start, 3)}", position=start)
-        self.mover.move(start, self.start_orientation)
         frame = self._background("closed, above the cube")
         if frame.covered_any(BOTTOM_HOLES):
             raise RuntimeError(f"Bottom holes {sorted(frame.covered & BOTTOM_HOLES)} covered in the air")
 
-        z_end = CUBE_TOP_GUESS - cfg.search_below
+        z_end = self.cube.top_guess - cfg.search_below
         self.event(
             "surface_search",
             f"Stepping down {cfg.search_step * 1e3:.1f} mm per goal to z = {z_end:.3f} m until holes {sorted(BOTTOM_HOLES)}",
@@ -382,7 +412,7 @@ class CubeExplorer:
         )
         found = self.step_down(start, z_end, self.start_orientation, cfg.search_step, BOTTOM_HOLES)
         if found is None:
-            raise RuntimeError(f"No contact down to z = {z_end:.3f} m: is the cube there (CUBE_XY, CUBE_TOP_GUESS)?")
+            raise RuntimeError(f"No contact down to z = {z_end:.3f} m: is the cube there (cube xy, top_guess)?")
         frame, top = found
         holes = sorted(frame.covered & BOTTOM_HOLES)
         self.event(
@@ -418,7 +448,7 @@ class CubeExplorer:
         return None
 
     def release_surface(self) -> None:
-        above = np.array([*CUBE_XY, self.top_z + self.cfg.clearance])
+        above = np.array([*self.cube.xy, self.top_z + self.cfg.clearance])
         self.event("surface_release", "Up and opening the gripper", position=above)
         self.mover.move(above, self.start_orientation)
         self._gripper_to(self.cfg.open_width, self.cfg.fast_speed)
@@ -427,8 +457,8 @@ class CubeExplorer:
     def grasp(self, trial: Trial, grasp: Grasp) -> None:
         cfg = self.cfg
         orientation = grasp_orientation(self.start_orientation, grasp.yaw_deg)
-        target = grasp_position(CUBE_XY, self.top_z, grasp, self.start_orientation)
-        width = cube_width(CUBE_SIZE, grasp.yaw_deg)
+        target = grasp_position(self.cube.xy, self.top_z, grasp, self.start_orientation)
+        width = cube_width(self.cube.size, grasp.yaw_deg)
         trial.position, trial.cube_width = target.tolist(), width
         if width + cfg.fast_margin > min(cfg.open_width, self.gripper.max_width):
             raise RuntimeError(f"The cube ({width * 1e3:.0f} mm at {grasp.yaw_deg:g} deg) does not fit the open gripper")
@@ -455,7 +485,7 @@ class CubeExplorer:
         early, frame = self.close_until(fast, cfg.fast_speed, lambda f: f.covered_any(FACE_HOLES), "a face hole (early)")
         if early:
             raise RuntimeError(
-                f"Face holes {sorted(frame.covered & FACE_HOLES)} covered during the fast close to {fast * 1e3:.1f} mm: is CUBE_SIZE ({CUBE_SIZE * 1e3:.0f} mm) right?"
+                f"Face holes {sorted(frame.covered & FACE_HOLES)} covered during the fast close to {fast * 1e3:.1f} mm: is the cube size ({self.cube.size * 1e3:.0f} mm) right?"
             )
 
         stop_width = max(width - cfg.contact_overtravel, self.gripper.min_width)
@@ -529,7 +559,7 @@ class CubeExplorer:
     def run(self, grasps: tuple[Grasp, ...], repetitions: int, surface_only: bool = False) -> list[Trial]:
         self.mover.activate()
         self.start_orientation = self.robot.end_effector_pose.orientation  # Top-down, as at home
-        self.event("start", "Surface search", cube_xy=CUBE_XY, cube_size=CUBE_SIZE, top_guess=CUBE_TOP_GUESS)
+        self.event("start", "Surface search", cube_xy=self.cube.xy, cube_size=self.cube.size, top_guess=self.cube.top_guess)
         self.top_z = self.find_top()
         self.release_surface()
         trials = [] if surface_only else self.run_grasps(grasps, repetitions)
@@ -616,6 +646,51 @@ def _hole_ids(input_: str, cfg_touch) -> list[int]:
         return [int(i) for i in cal["hole_ids"]]
 
 
+@dataclass(frozen=True)
+class DemoSettings:
+    """Everything a run is set up with: the sections of a config file (`load_settings`)."""
+
+    cube: Cube = CUBE
+    repetitions: int = REPETITIONS
+    grasps: tuple[Grasp, ...] = GRASPS
+    demo: GripperDemoConfig = CFG
+    sensor: PywgConfig = PywgConfig()
+
+
+def load_settings(path=None, base: DemoSettings = DemoSettings()) -> DemoSettings:
+    """`base` updated with the YAML file at `path` (None: `base`). Sections: `cube`, `demo`, `sensor` (fields of
+    `Cube`, `GripperDemoConfig`, `touch.PywgConfig`; only those given change), `repetitions`, and `grasps` (a list of
+    `Grasp` fields; replaces the whole list). Relative paths are from the file's folder."""
+    from pywg import config as config_file
+
+    if path is None:
+        return base
+    data = config_file.load(path)
+    config_file.check_sections(data, [f.name for f in fields(DemoSettings)], path)
+    sensor_values = dict(data.get("sensor") or {})
+    if "calibration_path" in sensor_values:
+        sensor_values["calibration_path"] = config_file.resolve_path(sensor_values["calibration_path"], path)
+    grasps = base.grasps
+    if "grasps" in data:
+        if not isinstance(data["grasps"], list) or not data["grasps"]:
+            raise ValueError(f"{path}: grasps must be a non-empty list")
+        for k, g in enumerate(data["grasps"]):
+            if not isinstance(g, dict) or "name" not in g or "depth" not in g:
+                raise ValueError(f"{path}: grasps[{k}] needs at least a name and a depth, got {g!r}")
+        grasps = tuple(config_file.update(Grasp(name="", depth=0.0), g, f"{path}: grasps[{k}]") for k, g in enumerate(data["grasps"]))
+        names = [g.name for g in grasps]
+        if len(set(names)) != len(names):
+            raise ValueError(f"{path}: grasp names must be unique, got {names}")
+    return replace(
+        base,
+        cube=config_file.update(base.cube, data.get("cube"), f"{path}: cube"),
+        repetitions=int(data.get("repetitions", base.repetitions)),
+        grasps=grasps,
+        demo=config_file.update(base.demo, data.get("demo"), f"{path}: demo"),
+        sensor=config_file.update(base.sensor, sensor_values, f"{path}: sensor"),
+    )
+
+
 def _json_default(value):
     if isinstance(value, (np.ndarray, np.generic)):
         return value.tolist()
@@ -638,9 +713,17 @@ def _submodule_commit() -> str | None:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    names = [g.name for g in GRASPS]
-    parser.add_argument("--grasps", nargs="+", choices=names, default=names, help="positions of GRASPS to do")
-    parser.add_argument("--repetitions", type=int, default=REPETITIONS, help=f"rounds over the grasps ({REPETITIONS})")
+    parser.add_argument("--config", type=Path, help="YAML settings file (see DemoSettings); options below win over it")
+    # The file's values are the defaults of the options below: read it first
+    known, _ = parser.parse_known_args()
+    try:
+        settings = load_settings(known.config)
+    except (OSError, ValueError, TypeError) as e:
+        parser.exit(1, f"Error in --config: {e}\n")
+    names = [g.name for g in settings.grasps]
+    parser.add_argument("--grasps", nargs="+", choices=names, default=names, help="positions to do (default: all)")
+    parser.add_argument("--repetitions", type=int, default=settings.repetitions, help=f"rounds over the grasps ({settings.repetitions})")
+    parser.add_argument("--dump-config", action="store_true", help="print the settings as YAML and exit")
     parser.add_argument("--surface-only", action="store_true", help="steps 1-2 only (find the cube top)")
     parser.add_argument("--no-home", action="store_true", help="start from where the arm is, not from home")
     parser.add_argument("--no-record", action="store_true", help="do not save the run")
@@ -652,10 +735,17 @@ def main():
         default="pywg",
         help="pywg: the waveguide (Teensy V2 over USB); terminal: contacts typed, without the sensor",
     )
-    add_pywg_args(parser)
+    add_pywg_args(parser, default=settings.sensor)
     args = parser.parse_args()
-    grasps = tuple(g for g in GRASPS if g.name in args.grasps)
-    cfg_touch = pywg_config(args)
+    grasps = tuple(g for g in settings.grasps if g.name in args.grasps)
+    cfg_touch = pywg_config(args, default=settings.sensor)
+    settings = replace(settings, grasps=grasps, repetitions=args.repetitions, sensor=cfg_touch)
+    cfg, cube = settings.demo, settings.cube
+    if args.dump_config:
+        from pywg import config as config_file
+
+        print(config_file.dump({f.name: getattr(settings, f.name) for f in fields(settings)}), end="")
+        return
     if args.input == "pywg" and not cfg_touch.calibration_path.exists():
         parser.exit(1, f"Error: no calibration at {cfg_touch.calibration_path} (--sensor-calibration)\n")
 
@@ -667,15 +757,26 @@ def main():
     if not args.no_record:
         metadata = {
             "args": vars(args),
-            "demo": asdict(CFG),
+            "config_file": None if args.config is None else str(args.config.resolve()),
+            "demo": asdict(cfg),
             "teensy": asdict(cfg_touch) if args.input == "pywg" else None,
-            "cube": {"xy": CUBE_XY, "size": CUBE_SIZE, "top_guess": CUBE_TOP_GUESS},
+            "cube": asdict(cube),
+            "repetitions": settings.repetitions,
             "grasps": [asdict(g) for g in grasps],
             "holes": {"bottom": sorted(BOTTOM_HOLES), "face": sorted(FACE_HOLES)},
             "pywg_commit": _submodule_commit(),
         }
         logger = recording.start_logger("gripper", args.notes, json.loads(json.dumps(metadata, default=_json_default)))
-        recorder = recording.GripperRecorder(logger, Path(logger.run_dir))
+        run_dir = Path(logger.run_dir)
+        recorder = recording.GripperRecorder(logger, run_dir)
+        import shutil
+
+        from pywg import config as config_file
+
+        # The settings used (after the command line), and the file as written
+        (run_dir / "settings.yaml").write_text(config_file.dump({f.name: getattr(settings, f.name) for f in fields(settings)}))
+        if args.config is not None:
+            shutil.copy2(args.config, run_dir / f"config_{args.config.name}")
         print(f"Recording to {logger.run_dir}")
 
     robot = Robot(namespace="fr3")
@@ -684,7 +785,7 @@ def main():
         touch = PywgTouchSource(cfg_touch, listener=recorder)
     else:
         touch = TerminalTouchSource(TERMINAL_ALIASES)
-    explorer = CubeExplorer(robot, gripper, touch, CFG, recorder)
+    explorer = CubeExplorer(robot, gripper, touch, cfg, recorder, cube)
 
     def sequence():
         robot.wait_until_ready()
@@ -694,7 +795,7 @@ def main():
         if not args.no_home:
             print("Going home...")
             robot.home()
-        gripper.set_target(min(CFG.open_width, gripper.max_width), speed=CFG.fast_speed, block=True)
+        gripper.set_target(min(cfg.open_width, gripper.max_width), speed=cfg.fast_speed, block=True)
         touch.start()  # pywg: background with the gripper open, in the air
         explorer.run(grasps, args.repetitions, args.surface_only)
         if not args.no_home:

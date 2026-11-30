@@ -82,14 +82,15 @@ def test_grasp_orientation_keeps_pointing_down():
 
 # --- The pywg source, against a fake USB link speaking the V2 protocol
 class FakeUsbLink:
-    """Answers the commands like TEENSY_BLUETOOTH_V2 (holding a calibration), and once streaming sends, every cycle,
-    a raw frame then a map in which `covered` holes have amplitude 1.2. Items are stamped `rx` (arrival order) like
-    touch.ordered_usb_link, and cycles come `BURST` at a time, as when the reader lags."""
+    """Answers the commands like TEENSY_BLUETOOTH_V2 (holding a calibration). Every cycle it sends a raw frame (as
+    the firmware does while the port is open; `frame_fn(cycle, covered)`, default: the cycle number in every sample)
+    and, once streaming, a map in which `covered` holes have amplitude 1.2. Items are stamped `rx` (arrival order)
+    like touch.ordered_usb_link, and cycles come `BURST` at a time, as when the reader lags."""
 
     CYCLE_S = 0.005
     BURST = 3
 
-    def __init__(self, port):
+    def __init__(self, port, frame_fn=None):
         from pywg.links import _Link
         from pywg.protocol import CMD
 
@@ -99,6 +100,7 @@ class FakeUsbLink:
         self._stop = threading.Event()
         self.cycle = self._rx = 0
         self._lock = threading.Lock()
+        self.frame_fn = frame_fn or (lambda cycle, covered: np.full(1500, cycle, dtype=np.uint16))
 
     def get(self, kind, timeout=None):
         return self.link.get(kind, timeout)
@@ -134,13 +136,15 @@ class FakeUsbLink:
     def _stream(self):
         while not self._stop.is_set():
             time.sleep(self.CYCLE_S)
-            for _ in range(self.BURST if self.streaming else 0):
+            for _ in range(self.BURST):
                 self._cycle()
 
     def _cycle(self):
         self.cycle += 1
-        samples = np.full(1500, self.cycle, dtype=np.uint16)
+        samples = self.frame_fn(self.cycle, set(self.covered))
         self._put("frame", dict(type="frame", samples=samples, received=time.time()))
+        if not self.streaming:
+            return
         amplitudes = np.array([1.2 if i in self.covered else 0.05 for i in HOLE_IDS])
         self._put(
             "map",
@@ -152,7 +156,7 @@ class ListLog:
     """touch.PywgListener keeping what it gets."""
 
     def __init__(self):
-        self.raw, self.maps, self.backgrounds, self.calibrations = [], [], [], []
+        self.raw, self.maps, self.backgrounds, self.calibrations, self.pc_maps = [], [], [], [], []
 
     def calibration(self, cfg, cal):
         self.calibrations.append(cal)
@@ -163,8 +167,12 @@ class ListLog:
     def map(self, t, packet, raw_index, covered):
         self.maps.append((packet["sequence"], raw_index, covered))
 
-    def background(self, t, reason, cycles, samples):
+    def pc_map(self, t, result, raw_index, covered):
+        self.pc_maps.append((raw_index, covered, result))
+
+    def background(self, t, reason, cycles, samples, source="teensy"):
         self.backgrounds.append((reason, None if samples is None else float(samples[0])))
+        self.sources = getattr(self, "sources", []) + [source]
 
 
 @pytest.fixture
@@ -225,6 +233,174 @@ def test_pywg_source_background_again(pywg_source):
     assert link.commands[-2:] == ["record_background", "send_raw"]
 
 
+# --- processing "pc": pywg.estimate on the raw frames
+def _gripper_cal():
+    from touch import WAVEGUIDE_REPO
+
+    path = WAVEGUIDE_REPO / "sensors" / "calibration" / "gripper_18-23_19-11-2026.npz"
+    if not path.exists():
+        pytest.skip("No gripper calibration (external/WAVEGUIDE_HOLES_PROJECT submodule)")
+    return path
+
+
+def pressed_frames(cal_path):
+    """frame_fn of FakeUsbLink: the calibration's background, plus each covered hole's template (a press)."""
+    import pywg
+
+    cal = pywg.load_calibration(cal_path)
+    background = np.asarray(cal["background"], dtype=float)
+    start, stop = int(cal["search_start"]), int(cal["search_stop"])
+    ids = [int(i) for i in cal["hole_ids"]]
+
+    def frame(cycle, covered):
+        out = background.copy()
+        for hole in covered:
+            out[start:stop] += np.asarray(cal["template_re"][ids.index(hole)], dtype=float)
+        return np.clip(np.round(out), 0, 4095).astype(np.uint16)
+
+    return frame
+
+
+def pc_source(teensy_maps, **cfg):
+    pytest.importorskip("pywg")
+    cal = _gripper_cal()
+    links, log = [], ListLog()
+
+    def factory(port):
+        links.append(FakeUsbLink(port, frame_fn=pressed_frames(cal)))
+        return links[0]
+
+    config = PywgConfig(calibration_path=cal, upload=False, processing="pc", teensy_maps=teensy_maps, **cfg)
+    source = PywgTouchSource(config, listener=log, link_factory=factory)
+    source.start()
+    return source, links[0], log
+
+
+def test_pc_processing_alone_sends_nothing_to_the_teensy():
+    source, link, log = pc_source(teensy_maps=False)
+    try:
+        assert link.commands == []  # No upload, no command: the raw frames come anyway
+        assert log.sources == ["pc"] and source.pc_background is not None
+        wait_for(lambda: (f := source.latest()) is not None and not f.covered)
+        link.covered = {15}
+        wait_for(lambda: (f := source.latest()) is not None and f.covered == {15})
+        frame = source.latest()
+        assert frame.peak_amplitude({15}) == pytest.approx(1.0, abs=0.1)
+        assert log.maps == []  # No Teensy map
+        raw_index, covered, result = log.pc_maps[-1]
+        assert covered == [15] and result["explained"] > 0.9 and raw_index < source.n_raw
+    finally:
+        source.close()
+
+
+def test_pc_processing_with_the_teensy_maps_beside_it():
+    source, link, log = pc_source(teensy_maps=True, average=2)
+    try:
+        assert "record_background" in link.commands and link.commands[-1] == "stream"
+        assert log.sources == ["teensy", "pc"]  # Both backgrounds
+        link.covered = {25}
+        wait_for(lambda: (f := source.latest()) is not None and f.covered == {25})
+        wait_for(lambda: len(log.maps) > 5)  # The Teensy's maps, recorded only
+        # average 2: one PC result per two raw frames
+        indices = [i for i, _, _ in log.pc_maps]
+        assert all(b - a == 2 for a, b in zip(indices, indices[1:]))
+        source.record_background("again")
+        assert log.sources[-2:] == ["teensy", "pc"]
+    finally:
+        source.close()
+
+
+def test_pc_processing_needs_raw_frames():
+    pytest.importorskip("pywg")
+    cal = _gripper_cal()
+
+    class Silent(FakeUsbLink):
+        def _cycle(self):
+            pass
+
+    source = PywgTouchSource(
+        PywgConfig(calibration_path=cal, processing="pc", teensy_maps=False),
+        link_factory=lambda port: Silent(port),
+    )
+    source.BACKGROUND_TIMEOUT_S = 0.3
+    try:
+        with pytest.raises(RuntimeError, match="No raw frames"):
+            source.start()
+    finally:
+        source.close()
+
+
+# --- Config file (--config)
+def test_load_settings_from_yaml(tmp_path):
+    (tmp_path / "cal.npz").write_bytes(b"")
+    path = tmp_path / "demo.yaml"
+    path.write_text(
+        """
+cube: {xy: [0.5, 0.1], size: 0.04}
+repetitions: 2
+grasps:
+  - {name: a, depth: 0.01}
+  - {name: b, depth: 0.02, yaw_deg: 45}
+demo: {contact_speed: 0.02}
+sensor: {processing: pc, phase_deg: 20, calibration_path: cal.npz}
+"""
+    )
+    settings = wg_gripper_demo.load_settings(path)
+    assert settings.cube.xy == (0.5, 0.1) and settings.cube.size == 0.04
+    assert settings.cube.top_guess == wg_gripper_demo.CUBE.top_guess  # Not given: kept
+    assert settings.repetitions == 2 and [g.name for g in settings.grasps] == ["a", "b"]
+    assert settings.grasps[1].yaw_deg == 45 and settings.demo.contact_speed == 0.02
+    assert settings.demo.move_speed == wg_gripper_demo.CFG.move_speed
+    assert settings.sensor.processing == "pc" and settings.sensor.phase_deg == 20
+    assert settings.sensor.calibration_path == tmp_path / "cal.npz"  # Relative to the file
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("demo: {contact_sped: 0.02}", "unknown keys \\['contact_sped'\\]"),
+        ("cubes: {size: 0.04}", "unknown sections"),
+        ("grasps: [{name: a}]", "needs at least a name and a depth"),
+        ("grasps: [{name: a, depth: 0.01}, {name: a, depth: 0.02}]", "unique"),
+        ("sensor: {processing: gpu}", "processing must be one of"),
+    ],
+)
+def test_load_settings_rejects_mistakes(tmp_path, text, message):
+    path = tmp_path / "bad.yaml"
+    path.write_text(text)
+    with pytest.raises(ValueError, match=message):
+        wg_gripper_demo.load_settings(path)
+
+
+def test_example_config_loads():
+    path = Path(wg_gripper_demo.__file__).parent / "configs" / "gripper_demo.yaml"
+    settings = wg_gripper_demo.load_settings(path)
+    assert settings.grasps and settings.sensor.processing in ("teensy", "pc")
+
+
+def test_command_line_wins_over_the_file(tmp_path):
+    import subprocess
+
+    import yaml
+
+    path = tmp_path / "demo.yaml"
+    path.write_text("repetitions: 5\nsensor: {threshold: 0.6, phase_deg: 20, upload: false}\ndemo: {hold_s: 1.0}\n")
+    script = Path(wg_gripper_demo.__file__)
+    out = subprocess.run(
+        [sys.executable, str(script), "--config", str(path), "--threshold", "0.7", "--dump-config"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=script.parent,
+    )
+    assert out.returncode == 0, out.stderr
+    dumped = yaml.safe_load(out.stdout)
+    assert dumped["sensor"]["threshold"] == 0.7  # Command line
+    assert dumped["sensor"]["phase_deg"] == 20 and dumped["sensor"]["upload"] is False  # File
+    assert dumped["repetitions"] == 5 and dumped["demo"]["hold_s"] == 1.0
+    assert dumped["demo"]["move_speed"] == wg_gripper_demo.CFG.move_speed  # Default
+
+
 # --- The sequence, with a fake arm, gripper and waveguide
 class FakeRobot:
     """Reaches each goal at once; the arm cannot go below the cube top over the cube (it is rigid)."""
@@ -234,7 +410,7 @@ class FakeRobot:
 
         self.world, self.Pose = world, Pose
         self.pose = Pose(np.array([0.3, 0.0, 0.4]), DOWN)
-        self.goals = []
+        self.goals, self.widths = [], []  # Each goal, and the gripper width then
         self.controller_switcher_client = SimpleNamespace(switch_controller=lambda name: None)
         self.fr3_pose_controller_parameters_client = SimpleNamespace(load_param_config=lambda file_path: None, set_parameters=lambda params: None)
 
@@ -248,6 +424,7 @@ class FakeRobot:
     def publish_target(self, pose):
         position = pose.position.copy()
         self.goals.append(position)
+        self.widths.append(self.world.gripper.value)
         if self.world.over_cube(position) and self.world.gripper.value < 0.01:
             position[2] = max(position[2], self.world.top)  # Closed fingertips on the cube top
         self.pose = self.Pose(position, pose.orientation)
@@ -341,12 +518,12 @@ def explorer(monkeypatch):
 def test_close_until_contact_and_target_first(explorer):
     demo, world, _ = explorer
     world.robot.pose.position[:] = [*world.xy, world.top - 0.01]
-    world.gripper.value = 0.048
-    stopped, frame = demo.close_until(0.03, 0.005, lambda f: f.covered_any(FACE_HOLES))
+    world.gripper.value = world.size + 0.008
+    stopped, frame = demo.close_until(world.size - 0.01, 0.005, lambda f: f.covered_any(FACE_HOLES))
     assert stopped and frame.covered == {5, 25} and world.gripper.value == pytest.approx(world.size)
-    world.gripper.value = 0.048
-    stopped, _ = demo.close_until(0.045, 0.005, lambda f: f.covered_any(FACE_HOLES))
-    assert not stopped and world.gripper.value == pytest.approx(0.045)
+    world.gripper.value = world.size + 0.008
+    stopped, _ = demo.close_until(world.size + 0.005, 0.005, lambda f: f.covered_any(FACE_HOLES))
+    assert not stopped and world.gripper.value == pytest.approx(world.size + 0.005)
 
 
 def test_sequence_finds_the_top_and_grasps(explorer):
@@ -359,7 +536,8 @@ def test_sequence_finds_the_top_and_grasps(explorer):
     steps = np.diff([g[2] for g in world.robot.goals[1:25]])
     assert np.allclose(steps[steps < 0], -FAST.search_step)
     phases = [p for p, _ in log.events]
-    assert phases[:5] == ["start", "surface_close", "surface_above", "surface_search", "surface_contact"]
+    assert phases[:6] == ["start", "surface_open", "surface_above", "surface_close", "surface_search", "surface_contact"]
+    assert world.robot.widths[0] == pytest.approx(0.08)  # To the start pose open: never closing on the cube
 
     assert [t["status"] for t in log.trials][:2] == ["ok", "ok"]
     assert log.trials[2]["status"].startswith("No contact")  # Fingertips above the top: nothing to grasp
@@ -394,7 +572,7 @@ def test_bigger_cube_stops_the_fast_close(explorer):
     demo, world, log = explorer
     world.size = wg_gripper_demo.CUBE_SIZE + 0.02  # Wider than the fast close target
     trials = demo.run((Grasp("center", depth=0.015),), repetitions=1)
-    assert "during the fast close" in trials[0].status and "CUBE_SIZE" in trials[0].status
+    assert "during the fast close" in trials[0].status and "cube size" in trials[0].status
     assert world.gripper.value == pytest.approx(0.08)  # Stopped on the contact, then released
 
 

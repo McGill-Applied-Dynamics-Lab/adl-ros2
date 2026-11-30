@@ -349,8 +349,13 @@ class GripperRecorder:
       `amplitudes` (one per hole of `hole_ids`, 1 = calibration press), `saturated`, `covered` (hole ids above the
       threshold) and `raw_index`, the index of its raw frame (the Teensy sends a cycle's frame just before its map;
       with `average` > 1, the last frame of the averaged ones)
-    - `sensor/background`: each background recorded on the Teensy: `reason`, `cycles`, `frame` (the Teensy's
-      background, ADC; None if not read back). The maps after it use it; no map is sent while it records
+    - `sensor/map_pc` (processing "pc"): every `pywg.estimate` on the PC, the frames the demo used: `amplitudes`,
+      `covered`, `explained`, `detected` / `amplitude` (the envelope peak in ADC against the calibration threshold),
+      `raw_index` (its raw frame; with `average` > 1, the last of the averaged ones). `sensor/map` then holds the
+      Teensy's maps, recorded beside it (`teensy_maps`)
+    - `sensor/background`: each background: `source` ("teensy": recorded on the Teensy and read back, None if not
+      received; no map is sent while it records. "pc": the mean of the raw frames, processing "pc"), `reason`,
+      `cycles`, `frame` (ADC). The results after it use it
     - `robot/state`: `position`, `orientation` (xyzw) of the end-effector, `target_position`, `target_orientation`,
       `q`, `dq`, `tau`, `tau_ext`, `force`, `torque` (estimated external wrench, base frame), `gripper_width` [m],
       `gripper_joints` [m]; None where not available
@@ -383,6 +388,7 @@ class GripperRecorder:
                 "threshold": _number(cfg.threshold),
                 "phase_deg": _number(cfg.phase_deg),
                 "average": int(cfg.average),
+                "processing": getattr(cfg, "processing", "teensy"),
             },
         )
 
@@ -405,9 +411,24 @@ class GripperRecorder:
             },
         )
 
-    def background(self, t_mono: float, reason: str, cycles: int, samples) -> None:
+    def pc_map(self, t_mono: float, result: dict, raw_index: int, covered: list[int]) -> None:
+        self._log(
+            "sensor/map_pc",
+            t_mono,
+            {
+                "amplitudes": np.asarray(result["amplitudes"], dtype=float),
+                "covered": [int(i) for i in covered],
+                "explained": float(result["explained"]),
+                "detected": bool(result["detected"]),
+                "amplitude": float(result["amplitude"]),
+                "raw_index": int(raw_index),
+            },
+        )
+
+    def background(self, t_mono: float, reason: str, cycles: int, samples, source: str = "teensy") -> None:
         frame = None if samples is None else np.asarray(samples, dtype=float)
-        self._log("sensor/background", t_mono, {"reason": reason, "cycles": int(cycles), "frame": frame})
+        values = {"source": source, "reason": reason, "cycles": int(cycles), "frame": frame}
+        self._log("sensor/background", t_mono, values)
 
     # --- Demo ---
     def event(self, phase: str, message: str, **data) -> None:

@@ -1,0 +1,41 @@
+# Settings of wg_gripper_demo.py (--config experiments/waveguide/configs/gripper_demo.yaml).
+# Every key is optional: a missing one keeps the script's default. Options on the command line win over this file.
+# `--dump-config` prints every setting (this file applied); the run folder keeps them (settings.yaml) and this file.
+# Lengths in m, speeds in m/s. Relative paths are from this file's folder.
+
+cube:
+  xy: [0.55, 0.0]       # its centre, base frame
+  size: 0.05            # side (faces aligned with the fingers at yaw 0)
+  top_guess: 0.21       # end-effector z when the closed fingertips touch its top (the search starts 3 cm above)
+
+repetitions: 3          # rounds over the grasps
+
+# The grasp positions (replaces the whole list): depth below the measured top, yaw_deg about the base z (45: on two
+# edges), lateral offset along the hand x (across the fingers). --grasps <names> picks some of them.
+grasps:
+  - {name: center_d20, depth: 0.02}
+  - {name: center_d30, depth: 0.03}
+  - {name: center_d50, depth: 0.05}
+  - {name: lateral_d15, depth: 0.015, lateral: 0.025}
+
+demo:                   # GripperDemoConfig (wg_gripper_demo.py): every field can be set here
+  move_speed: 0.05      # arm moves between poses
+  clearance: 0.03       # above the cube top between grasps
+  search_above: 0.03    # surface search: from top_guess + this ...
+  search_below: 0.03    # ... down to top_guess - this
+  grasp_step: 0.003     # descent beside the cube, per 0.5 s goal (fingertip holes watched)
+  fast_margin: 0.008    # fast close to the cube width + this
+  contact_speed: 0.01   # slow close until a face hole is covered
+  contact_overtravel: 0.02  # no contact this far under the cube width: the grasp fails
+  squeeze_mm: 1.0       # closing after the contact (mm)
+  hold_s: 2.0
+  background_each_grasp: true
+
+sensor:                 # touch.PywgConfig
+  calibration_path: /usr/local/data/csirois/git/WAVEGUIDE_HOLES_PROJECT-pywg/sensors/calibration/gripper_25-11.npz
+  processing: teensy    # teensy: the fit on board; pc: pywg.estimate on the raw frames, here
+  teensy_maps: true     # processing pc: also run the Teensy's fit, recorded beside it
+  phase_deg: 30         # nonneg phase tolerance (deg)
+  threshold: 0.5        # a hole is covered above this amplitude (1 = a calibration press)
+  average: 1            # cycles averaged per result
+  background_cycles: 10 # cycles averaged per background

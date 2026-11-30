@@ -100,7 +100,18 @@ up and open, (3) grasp the cube at each position of `GRASPS` (depths, 45 deg on 
 from the recording (on by default, `~/data/waveguide/gripper/<date-time>/`, streams in `recording.GripperRecorder`:
 every raw frame, every map, each background, the arm and gripper state at 50 Hz, events and one row per grasp).
 
-Set `CUBE_XY`, `CUBE_SIZE` and `CUBE_TOP_GUESS` at the top of the script first. After cloning (or in a new
+**Settings file.** `--config configs/gripper_demo.yaml` sets the cube, the grasps, the demo parameters and the
+sensor in one file (sections `cube`, `repetitions`, `grasps`, `demo`, `sensor`; a missing key keeps the default,
+an unknown key is an error). Options on the command line win over the file. `--dump-config` prints every setting
+in effect, and a recorded run keeps them (`settings.yaml`) with a copy of the file.
+
+**Processing on the PC.** `--processing pc` (or `sensor: {processing: pc}`) runs the nonneg fit on the PC
+(`pywg.estimate`, ~0.3 ms per frame) on the raw USB frames, against a background recorded from them, so
+`phase_deg`, `threshold`, `average` and `background_cycles` take effect without the firmware. The Teensy's fit still
+runs beside it and is recorded (`sensor/map`; the PC's results are `sensor/map_pc`); `--no-teensy-maps` drops it,
+and then nothing is sent to the Teensy (no upload).
+
+Set the cube (`CUBE_XY`, `CUBE_SIZE` and `CUBE_TOP_GUESS` at the top of the script, or the `cube` section) first. After cloning (or in a new
 worktree): `git submodule update --init --recursive` and `pixi install`.
 
 ```bash
