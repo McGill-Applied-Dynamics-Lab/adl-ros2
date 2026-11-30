@@ -1,0 +1,58 @@
+# Settings of wg_gripper_demo_blind.py (--config experiments/waveguide/configs/gripper_demo_blind.yaml).
+# Every key is optional except each object's top: a missing one keeps the script's default. Options on the command
+# line win (--object picks the object). `--dump-config` prints every setting (this file applied); the run folder keeps
+# them (settings.yaml) and this file. Lengths in m, speeds in m/s. Relative paths are from this file's folder.
+
+# The objects, by name (the full set). For each:
+#   xy: its centre, base frame        size: its width between the fingers at yaw 0 (box: side; round: diameter)
+#   top: MEASURE, end-effector z when the closed fingertips touch its top
+#   shape: box (the width grows to the diagonal as the hand turns) or round (the same at any yaw)
+#   grasps: its grasp positions: depth below the top, yaw_deg about the base z (45: a box on two edges), lateral
+#     offset along the hand x (across the fingers), width (optional: the width between the fingers at that grasp)
+objects:
+  cube:
+    xy: [0.575, 0.0]
+    size: 0.05
+    top: 0.205
+    shape: box
+    grasps:
+      - {name: center_d20, depth: 0.02}
+      - {name: center_d30, depth: 0.03}
+      - {name: center_d50, depth: 0.05}
+      # - {name: lateral_d20, depth: 0.020, lateral: 0.025}
+      # - {name: lateral_d30, depth: 0.03, lateral: 0.025}
+      # - {name: lateral_d50, depth: 0.05, lateral: 0.025}
+      # - {name: lateral2_d20, depth: 0.020, lateral: -0.025}
+      # - {name: lateral2_d30, depth: 0.03, lateral: -0.025}
+      # - {name: lateral2_d50, depth: 0.05, lateral: -0.025}
+  # cylinder:             # an example: uncomment, measure, then --object cylinder
+  #   xy: [0.55, 0.0]
+  #   size: 0.04
+  #   top: 0.19
+  #   shape: round
+  #   grasps:
+  #     - {name: center_d20, depth: 0.02}
+  #     - {name: turned_d20, depth: 0.02, yaw_deg: 45}
+
+repetitions: 3          # rounds over the object's grasps
+
+blind:                  # BlindConfig (wg_gripper_demo_blind.py): every field can be set here
+  object: cube          # the object grasped (--object)
+  move_speed: 0.05      # arm moves between poses
+  descend_speed: 0.02   # from above the object down to the grasp depth
+  clearance: 0.03       # above the object's top between grasps
+  grasp_speed: 0.01     # closing on the object
+  grasp_force: 5.0     # N, held on the object
+  grasp_epsilon: 0.01   # the grasp succeeds if the fingers stop within this of the object's width
+  hold_s: 2.0
+  start_quiet_s: 2.0    # quiet window at the start (gripper open, in the air)
+  quiet_s: 1.0          # quiet window above each grasp: backgrounds for the offline processing
+
+sensor:                 # touch.PywgConfig: only recorded (and fitted on the PC for --live-plot)
+  calibration_path: /usr/local/data/csirois/git/WAVEGUIDE_HOLES_PROJECT-pywg/sensors/calibration/gripper_v4.npz
+  processing: pc
+  teensy_maps: false    # nothing sent to the Teensy: the raw frames come while the port is open
+  phase_deg: 30
+  threshold: 0.5
+  average: 1
+  background_cycles: 10

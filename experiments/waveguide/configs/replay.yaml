@@ -1,0 +1,27 @@
+# Settings of replay_gripper.py (--config experiments/waveguide/configs/replay.yaml): the offline processing of a
+# gripper demo run. Every key is optional. Options on the command line win. In the viewer, R reloads this file.
+# Relative paths are from this file's folder.
+
+processing:
+  calibration: null     # null: the run's copy (calibration_1.npz); or e.g. /path/to/sensors/calibration/gripper_25-11.npz
+  phase_deg: 30         # nonneg phase tolerance (deg)
+  threshold: 0.5        # a hole is covered above this amplitude (1 = a calibration press)
+  average: 1            # frames averaged per result
+  background: quiet     # quiet: each quiet window (blind demo); recorded: the run's backgrounds; start: one for all
+  quiet_skip_s: 0.2     # the start of each quiet window, left out (the arm settling)
+  max_amplitude: 1.5    # top of the colour scale
+
+video:
+  path: null            # the phone video, e.g. ~/videos/take1.mp4
+  video_s: null         # time of the sync event (the tap on the waveguide) in the video [s]
+  run_s: tap            # its time in the run [s from the start]; tap: found in the raw frames
+  tap_search_s: 30      # tap: searched in the first seconds of the run
+  offset_s: null        # or directly: run time = video time + offset_s
+
+export:                 # --export out.mp4
+  fps: 15
+  start_s: null         # part of the run [s]; null: all
+  end_s: null
+  width: 1600
+  height: 900
+  window_s: 10          # time shown in the plots, 3/4 before the cursor

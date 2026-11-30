@@ -33,9 +33,9 @@ demo:                   # GripperDemoConfig (wg_gripper_demo.py): every field ca
 
 sensor:                 # touch.PywgConfig
   calibration_path: /usr/local/data/csirois/git/WAVEGUIDE_HOLES_PROJECT-pywg/sensors/calibration/gripper_25-11.npz
-  processing: teensy    # teensy: the fit on board; pc: pywg.estimate on the raw frames, here
-  teensy_maps: true     # processing pc: also run the Teensy's fit, recorded beside it
+  processing: pc    # teensy: the fit on board; pc: pywg.estimate on the raw frames, here
+  teensy_maps: false     # processing pc: also run the Teensy's fit, recorded beside it
   phase_deg: 30         # nonneg phase tolerance (deg)
   threshold: 0.5        # a hole is covered above this amplitude (1 = a calibration press)
-  average: 1            # cycles averaged per result
+  average: 3            # cycles averaged per result
   background_cycles: 10 # cycles averaged per background

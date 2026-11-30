@@ -163,6 +163,7 @@ waveguide-sensor = "python experiments/waveguide/sensor.py"
 pyqt5 = "*"
 # Waveguide processing and Teensy link (submodule, branch pywg; pyqtgraph uses the PyQt5 above)
 pywg = { path = "external/WAVEGUIDE_HOLES_PROJECT/pywg", editable = true }
+pyrealsense2 = ">=2.55,<3" # camera.py: Intel RealSense (D435) video of the demos
 
 # -----------------------------
 # MARK: Dev

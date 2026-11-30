@@ -121,6 +121,26 @@ worktree): `git submodule update --init --recursive` and `pixi install`.
     pixi run -e wg python experiments/waveguide/wg_gripper_demo.py --repetitions 1 --grasps center_d15 edges_d15
 ```
 
+### Demo 2b - Gripper, blind (`wg_gripper_demo_blind.py`)
+The same grasps with the sensor only **recording**, for processing offline (the parameters tuned afterwards, the
+heatmap next to the video). The cube top is known (`cube.top`, measured once: the end-effector z with the closed
+fingertips on it), and each grasp closes with the gripper's force-limited grasp at the cube's width
+(`Gripper.grasp`). Above each grasp the arm waits `quiet_s` with the gripper open: a background window for the
+offline processing. The raw frames, the arm and gripper state and the events are recorded as for Demo 2
+(`~/data/waveguide/gripper_blind/<date-time>/`); `--live-plot` shows the PC fit meanwhile.
+
+**Video**: `--camera` records an Intel RealSense (D435/D435f) in the run folder: `camera.mp4` and
+`camera_frames.csv` (per video frame its `t_mono`, the clock of the sensor streams, and the camera's hardware
+timestamp), so the video lines up with the recording to about a frame. Check the camera alone with
+`python experiments/waveguide/camera.py --seconds 5`. On Linux the camera needs librealsense's udev rules once
+(`99-realsense-libusb.rules`, from the librealsense repository, in `/etc/udev/rules.d/`), and a USB 3 port.
+
+```bash
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo_blind.py --config experiments/waveguide/configs/gripper_demo_blind.yaml --camera
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo_blind.py --config ... --live-plot --repetitions 1
+    pixi run -e wg python experiments/waveguide/wg_gripper_demo_blind.py --config ... --no-sensor   # arm and gripper only
+```
+
 ### Demo 3 - Robot body (`wg_body_demo.py`)
 The waveguide is on link 5: holding holes accelerates the arm along their direction (`BodyDemoConfig.direction_holes`),
 touching against the motion stops it, and it stays in an absolute bounding box. Streams to `osc_pd_controller`.

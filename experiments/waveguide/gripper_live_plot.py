@@ -6,6 +6,9 @@ Made from the Teensy's nonneg maps (`touch.PywgTouchSource`; with `--input termi
 2. Amplitudes: one bar per hole (1 = a calibration press), in the color of its group (`GROUPS`: the two finger faces
    and the fingertips), vermillion above the threshold (dashed line)
 3. History: every hole's amplitude over the last `history_s` (newest on the right)
+4. Camera (`camera`, a camera.D435Recorder): its live frames, on the right
+
+Without a touch source (`touch` None, e.g. the blind demo's --no-sensor) only the status and the camera are shown.
 
 Qt runs in the main thread, the demo in another (`wg_gripper_demo.run_with_live_plot`). Closing the window (or
 Ctrl+C) stops the demo at its next waveguide check.
@@ -46,20 +49,37 @@ def show(
     style: PlotStyle = PLOT_STYLE,
     history_s: float = 10.0,
     max_amplitude: float = 1.5,
+    camera=None,
 ) -> None:
     """The live plot (see the module docstring), refreshed at ~30 Hz until the window is closed (or Ctrl+C).
     `status()`: {"message", "width" [m], "z" [m]} (None where not known). `stop_event` set: the demo ended (the
     window stays open, to look at the last data)."""
     tools = _PlotTools(style, "Waveguide gripper demo")
     pg, QtCore, c, app = tools.pg, tools.QtCore, tools.c, tools.app
-    hole_ids = [int(i) for i in hole_ids]
+    hole_ids = [int(i) for i in hole_ids] if touch is not None else []
     x = np.arange(len(hole_ids))
 
     win = pg.GraphicsLayoutWidget(title="Waveguide gripper demo")
-    win.resize(*style.window_size)
+    sensor, columns = touch is not None, (touch is not None) + (camera is not None)
+    width, height = style.window_size
+    if not sensor:
+        width, height = 1000, 650  # The status and the camera only
+    elif camera is not None:
+        width *= 2  # The camera on the right of the sensor panels
+    win.resize(width, height)
 
     # 1. Status
-    status_label = win.addLabel("", row=0, col=0, size=f"{style.status_pt - 6}pt", color=c["foreground"])
+    status_label = win.addLabel(
+        "", row=0, col=0, colspan=max(columns, 1), size=f"{style.status_pt - 6}pt", color=c["foreground"]
+    )
+    update_camera = None
+    if camera is not None:  # 4. Camera, on the right of the sensor panels
+        from camera import camera_panel
+
+        update_camera = camera_panel(pg, win, row=1, col=1 if sensor else 0, rowspan=2 if sensor else 1)
+    if not sensor:
+        _run(app, QtCore, win, lambda: _status(status_label, status(), stop_event, [], True, update_camera, camera))
+        return
 
     # 2. Amplitudes
     bars_plot = win.addPlot(row=1, col=0)
@@ -128,23 +148,35 @@ def show(
             t0, t1 = times[0], max(times[-1], times[0] + 1e-3)
             image.setRect(QtCore.QRectF(t0, 0.0, t1 - t0, len(hole_ids)))
 
-        s = status()
-        parts = [s.get("message") or ""]
-        if s.get("width") is not None:
-            parts.append(f"gripper {s['width'] * 1e3:.1f} mm")
-        if s.get("z") is not None:
-            parts.append(f"z {s['z']:.3f} m")
-        if errors:
-            parts = [f"Sensor stopped: {errors[-1]}"]
-        elif not history:
-            parts.append("waiting for the waveguide...")
-        if stop_event.is_set():
-            parts.append("(demo ended: close the window)")
-        status_label.setText("   |   ".join(p for p in parts if p))
+        _status(status_label, status(), stop_event, errors, bool(history), update_camera, camera)
 
-    win.show()
+    _run(app, QtCore, win, update)
+
+
+def _status(label, s: dict, stop_event, errors, has_data: bool, update_camera, camera) -> None:
+    """The status line (and the camera view, if any)."""
+    parts = [s.get("message") or ""]
+    if s.get("width") is not None:
+        parts.append(f"gripper {s['width'] * 1e3:.1f} mm")
+    if s.get("z") is not None:
+        parts.append(f"z {s['z']:.3f} m")
+    if errors:
+        parts = [f"Sensor stopped: {errors[-1]}"]
+    elif not has_data:
+        parts.append("waiting for the waveguide...")
+    if stop_event.is_set():
+        parts.append("(demo ended: close the window)")
+    label.setText("   |   ".join(p for p in parts if p))
+    if update_camera is not None:
+        update_camera(camera)
+
+
+def _run(app, QtCore, win, update) -> None:
+    """Shows `win` and calls `update` at ~30 Hz until it is closed (or Ctrl+C)."""
     signal.signal(signal.SIGINT, lambda *_: app.quit())  # Ctrl+C closes the plot (Python runs between the timer ticks)
     timer = QtCore.QTimer()
     timer.timeout.connect(update)
+    app.aboutToQuit.connect(timer.stop)  # No update once the window is going
     timer.start(33)
+    win.show()
     app.exec()

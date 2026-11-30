@@ -355,6 +355,51 @@ class Gripper:
         else:
             return self._send_goal_non_blocking(self._grasp_client, goal)
 
+    def grasp(
+        self,
+        width: float,
+        force: float | None = None,
+        speed: float | None = None,
+        epsilon_inner: float | None = None,
+        epsilon_outer: float | None = None,
+        block: bool = True,
+    ):
+        """Grasp an object of a known width: close at `speed` until the fingers hold it with `force`.
+
+        Unlike `close` (which aims at the minimum width), the grasp counts as successful when
+        the fingers stop within [width - epsilon_inner, width + epsilon_outer].
+
+        Args:
+            width (float): Expected object width in meters.
+            force (float, optional): Grasping force in N. Uses default_force if None.
+            speed (float, optional): Closing speed in m/s. Uses default_speed if None.
+            epsilon_inner (float, optional): Tolerance below `width` [m]. Config default if None.
+            epsilon_outer (float, optional): Tolerance above `width` [m]. Config default if None.
+            block (bool, optional): If True, wait for the action to complete.
+
+        Returns:
+            bool: True if the object was grasped within the tolerance (when block=True).
+            GripperActionFuture: Future for the action result (when block=False).
+        """
+        if not (self.config.min_width <= width <= self.config.max_width):
+            raise ValueError(
+                f"Grasp width {width} is out of bounds "
+                f"[{self.config.min_width}, {self.config.max_width}]"
+            )
+        goal = Grasp.Goal()
+        goal.width = float(width)
+        goal.speed = speed if speed is not None else self.config.default_speed
+        goal.force = force if force is not None else self.config.default_force
+        goal.epsilon.inner = (
+            epsilon_inner if epsilon_inner is not None else self.config.grasp_epsilon_inner
+        )
+        goal.epsilon.outer = (
+            epsilon_outer if epsilon_outer is not None else self.config.grasp_epsilon_outer
+        )
+        if block:
+            return self._send_goal_blocking(self._grasp_client, goal)
+        return self._send_goal_non_blocking(self._grasp_client, goal)
+
     def open(self, speed: float | None = None, block: bool = True):
         """Open the gripper using move action.
 

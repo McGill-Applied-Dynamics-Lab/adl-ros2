@@ -44,7 +44,7 @@ import json
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -67,8 +67,8 @@ CUBE_SIZE = 0.050  # m, side of the cube (faces aligned with the fingers at yaw 
 CUBE_TOP_GUESS = 0.21
 REPETITIONS = 3  # Rounds over GRASPS
 
-BOTTOM_HOLES = frozenset(range(11, 20))  # On the fingertips: the surface contact
-FACE_HOLES = frozenset(range(1, 11)) | frozenset(range(20, 30))  # On the inner faces of the fingers
+BOTTOM_HOLES = frozenset(range(7, 7))  # On the fingertips: the surface contact
+FACE_HOLES = frozenset(range(1, 7)) | frozenset(range(7, 15))  # On the inner faces of the fingers
 TERMINAL_ALIASES = {"bottom": (15,), "face": (5, 25)}  # --input terminal: names for the contacts to type
 MIN_Z = 0.05  # m, fr3_pose_controller workspace.min z (configs/controllers/fr3_pose/default.yaml): goals are clipped
 
@@ -81,6 +81,9 @@ class Cube:
     size: float = CUBE_SIZE  # m, side (faces aligned with the fingers at yaw 0)
     # m, end-effector z expected when the closed fingertips touch its top (see CUBE_TOP_GUESS)
     top_guess: float = CUBE_TOP_GUESS
+    # m, that z measured (jog the closed fingertips onto the top): the blind demo (wg_gripper_demo_blind.py) grasps
+    # from it, with no surface search. None: not measured
+    top: float | None = None
 
 
 CUBE = Cube()
@@ -94,6 +97,8 @@ class Grasp:
     depth: float  # m, fingertips below the cube top
     yaw_deg: float = 0.0  # Hand rotation about the base z from the start orientation (0: fingers on two faces)
     lateral: float = 0.0  # m, offset from the cube's centre along the hand x (across the fingers' width)
+    # m, the object's width between the fingers at this grasp (blind demo); None: from the object's size and shape
+    width: float | None = None
 
 
 GRASPS = (
@@ -183,7 +188,9 @@ class PoseMover:
         from arm_client import CONFIG_DIR
 
         self.robot.controller_switcher_client.switch_controller("fr3_pose_controller")
-        self.robot.fr3_pose_controller_parameters_client.load_param_config(file_path=CONFIG_DIR / "controllers" / "fr3_pose" / "default.yaml")
+        self.robot.fr3_pose_controller_parameters_client.load_param_config(
+            file_path=CONFIG_DIR / "controllers" / "fr3_pose" / "default.yaml"
+        )
         # Publish each goal once instead of republishing at 100 Hz (each repeat would be a new >= 0.5 s move)
         self.robot.set_target_streaming(True)
 
@@ -195,7 +202,9 @@ class PoseMover:
         if position[2] < MIN_Z:
             raise RuntimeError(f"Target z {position[2]:.3f} m under the controller's workspace ({MIN_Z} m)")
         if speed != self._speed:
-            self.robot.fr3_pose_controller_parameters_client.set_parameters([("motion.max_linear_velocity", float(speed))])
+            self.robot.fr3_pose_controller_parameters_client.set_parameters(
+                [("motion.max_linear_velocity", float(speed))]
+            )
             time.sleep(0.01)  # The controller refreshes its parameters on its next update
             self._speed = speed
         current = self.robot.end_effector_pose
@@ -250,7 +259,9 @@ class CubeExplorer:
     """The sequence of the module docstring. `recorder` (recording.GripperRecorder or None) gets the events and
     trials."""
 
-    def __init__(self, robot, gripper, touch: TouchSource, cfg: GripperDemoConfig = CFG, recorder=None, cube: Cube = CUBE):
+    def __init__(
+        self, robot, gripper, touch: TouchSource, cfg: GripperDemoConfig = CFG, recorder=None, cube: Cube = CUBE
+    ):
         self.robot, self.gripper, self.touch, self.cfg = robot, gripper, touch, cfg
         self.recorder, self.cube = recorder, cube
         self.mover = PoseMover(robot, cfg) if robot is not None else None
@@ -316,14 +327,18 @@ class CubeExplorer:
         )
 
     # --- Gripper
-    def close_until(self, target_width: float, speed: float, stop: Callable[[TouchFrame], bool], what: str = "stop condition") -> tuple[bool, TouchFrame]:
+    def close_until(
+        self, target_width: float, speed: float, stop: Callable[[TouchFrame], bool], what: str = "stop condition"
+    ) -> tuple[bool, TouchFrame]:
         """Close towards `target_width` [m] at `speed` [m/s] until `stop(frame)` (`what`, for the prints) is true.
 
         Returns whether `stop` happened (False: the target width was reached first) and the frame then.
         """
         cfg = self.cfg
         t0 = time.monotonic()
-        print(f"  gripper: closing to {target_width * 1e3:.1f} mm at {speed * 1e3:.1f} mm/s until {what}; {self._width_text()}")
+        print(
+            f"  gripper: closing to {target_width * 1e3:.1f} mm at {speed * 1e3:.1f} mm/s until {what}; {self._width_text()}"
+        )
         future = self.gripper.set_target(target_width, speed=speed, block=False)
         t_end, t_print = t0 + cfg.close_timeout_s, t0
         try:
@@ -345,7 +360,9 @@ class CubeExplorer:
             raise
         frame = self._frame()
         result = getattr(future, "result", lambda: None)()
-        print(f"  gripper: reached the target without {what} after {time.monotonic() - t0:.2f} s (action result {result}), {self._width_text()}: {self._holes_text(frame)}")
+        print(
+            f"  gripper: reached the target without {what} after {time.monotonic() - t0:.2f} s (action result {result}), {self._width_text()}: {self._holes_text(frame)}"
+        )
         return False, frame
 
     def _stop_gripper(self, future) -> None:
@@ -425,7 +442,9 @@ class CubeExplorer:
         )
         return float(top[2])
 
-    def step_down(self, start, z_end: float, orientation: Rotation, step: float, holes) -> tuple[TouchFrame, np.ndarray] | None:
+    def step_down(
+        self, start, z_end: float, orientation: Rotation, step: float, holes
+    ) -> tuple[TouchFrame, np.ndarray] | None:
         """Steps down from `start` [m] to `z_end` [m], `step` [m] per goal, until one of `holes` is covered: then holds
         there and returns the frame and the end-effector position at the contact; None if `z_end` is reached first.
 
@@ -435,7 +454,9 @@ class CubeExplorer:
         speed = step / cfg.min_move_s
         while z > z_end:
             z = max(z - step, z_end)
-            t_step_end = time.monotonic() + self.mover.send([start[0], start[1], z], orientation, speed) + cfg.step_margin_s
+            t_step_end = (
+                time.monotonic() + self.mover.send([start[0], start[1], z], orientation, speed) + cfg.step_margin_s
+            )
             while time.monotonic() < t_step_end:
                 frame = self._frame()
                 if frame.covered_any(holes):
@@ -461,7 +482,9 @@ class CubeExplorer:
         width = cube_width(self.cube.size, grasp.yaw_deg)
         trial.position, trial.cube_width = target.tolist(), width
         if width + cfg.fast_margin > min(cfg.open_width, self.gripper.max_width):
-            raise RuntimeError(f"The cube ({width * 1e3:.0f} mm at {grasp.yaw_deg:g} deg) does not fit the open gripper")
+            raise RuntimeError(
+                f"The cube ({width * 1e3:.0f} mm at {grasp.yaw_deg:g} deg) does not fit the open gripper"
+            )
 
         above = np.array([target[0], target[1], self.top_z + cfg.clearance])
         self.event("grasp_above", f"[{trial.index}] {grasp.name}: above at {np.round(above, 3)}", **asdict(grasp))
@@ -482,7 +505,9 @@ class CubeExplorer:
         self.event("fast_close", f"Fast closing to {fast * 1e3:.1f} mm", width=fast)
         print(f"  waveguide before closing: {self._holes_text(self._frame())}")
         # Watched too: with a wrong CUBE_SIZE the fast close would squeeze the cube
-        early, frame = self.close_until(fast, cfg.fast_speed, lambda f: f.covered_any(FACE_HOLES), "a face hole (early)")
+        early, frame = self.close_until(
+            fast, cfg.fast_speed, lambda f: f.covered_any(FACE_HOLES), "a face hole (early)"
+        )
         if early:
             raise RuntimeError(
                 f"Face holes {sorted(frame.covered & FACE_HOLES)} covered during the fast close to {fast * 1e3:.1f} mm: is the cube size ({self.cube.size * 1e3:.0f} mm) right?"
@@ -494,7 +519,9 @@ class CubeExplorer:
             f"Closing until a face hole is covered, at {cfg.contact_speed * 1e3:.1f} mm/s",
             stop_width=stop_width,
         )
-        contact, frame = self.close_until(stop_width, cfg.contact_speed, lambda f: f.covered_any(FACE_HOLES), "a face hole")
+        contact, frame = self.close_until(
+            stop_width, cfg.contact_speed, lambda f: f.covered_any(FACE_HOLES), "a face hole"
+        )
         if not contact:
             raise RuntimeError(f"No contact down to {stop_width * 1e3:.1f} mm")
         trial.contact, trial.contact_t_mono = True, frame.t
@@ -559,7 +586,9 @@ class CubeExplorer:
     def run(self, grasps: tuple[Grasp, ...], repetitions: int, surface_only: bool = False) -> list[Trial]:
         self.mover.activate()
         self.start_orientation = self.robot.end_effector_pose.orientation  # Top-down, as at home
-        self.event("start", "Surface search", cube_xy=self.cube.xy, cube_size=self.cube.size, top_guess=self.cube.top_guess)
+        self.event(
+            "start", "Surface search", cube_xy=self.cube.xy, cube_size=self.cube.size, top_guess=self.cube.top_guess
+        )
         self.top_z = self.find_top()
         self.release_surface()
         trials = [] if surface_only else self.run_grasps(grasps, repetitions)
@@ -595,7 +624,7 @@ def robot_state(robot, gripper) -> dict:
     }
 
 
-def run_with_live_plot(sequence: Callable[[], None], explorer: CubeExplorer, touch, hole_ids, robot, gripper) -> None:
+def run_with_live_plot(sequence: Callable[[], None], explorer, touch, hole_ids, robot, gripper, camera=None) -> None:
     """`sequence` in a background thread, with the live plot (`gripper_live_plot.show`) in this one (Qt needs the main
     thread). Closing the window (or Ctrl+C) stops the sequence at its next waveguide check; its error is raised here."""
     import gripper_live_plot  # Qt, only needed here
@@ -626,7 +655,9 @@ def run_with_live_plot(sequence: Callable[[], None], explorer: CubeExplorer, tou
     thread = threading.Thread(target=control, name="gripper_demo", daemon=True)
     thread.start()
     try:
-        gripper_live_plot.show(touch, hole_ids, status, done, lambda: getattr(touch, "threshold", 0.0) or 0.5)
+        gripper_live_plot.show(
+            touch, hole_ids, status, done, lambda: getattr(touch, "threshold", 0.0) or 0.5, camera=camera
+        )
     finally:
         explorer.stop_requested.set()
         if thread.is_alive():
@@ -657,38 +688,53 @@ class DemoSettings:
     sensor: PywgConfig = PywgConfig()
 
 
-def load_settings(path=None, base: DemoSettings = DemoSettings()) -> DemoSettings:
-    """`base` updated with the YAML file at `path` (None: `base`). Sections: `cube`, `demo`, `sensor` (fields of
-    `Cube`, `GripperDemoConfig`, `touch.PywgConfig`; only those given change), `repetitions`, and `grasps` (a list of
-    `Grasp` fields; replaces the whole list). Relative paths are from the file's folder."""
+def load_settings(path=None, base=DemoSettings()):
+    """`base` (`DemoSettings`, or another settings dataclass of the same kind, e.g. the blind demo's) updated with the
+    YAML file at `path` (None: `base`). Each field of `base` is a section: a dataclass field (`cube`, `demo`, `sensor`,
+    ...) takes some of its fields (only those given change), `grasps` a list of `Grasp` fields (it replaces the whole
+    list), a number its value. Relative paths are from the file's folder."""
     from pywg import config as config_file
 
     if path is None:
         return base
     data = config_file.load(path)
-    config_file.check_sections(data, [f.name for f in fields(DemoSettings)], path)
-    sensor_values = dict(data.get("sensor") or {})
-    if "calibration_path" in sensor_values:
-        sensor_values["calibration_path"] = config_file.resolve_path(sensor_values["calibration_path"], path)
-    grasps = base.grasps
-    if "grasps" in data:
-        if not isinstance(data["grasps"], list) or not data["grasps"]:
-            raise ValueError(f"{path}: grasps must be a non-empty list")
-        for k, g in enumerate(data["grasps"]):
-            if not isinstance(g, dict) or "name" not in g or "depth" not in g:
-                raise ValueError(f"{path}: grasps[{k}] needs at least a name and a depth, got {g!r}")
-        grasps = tuple(config_file.update(Grasp(name="", depth=0.0), g, f"{path}: grasps[{k}]") for k, g in enumerate(data["grasps"]))
-        names = [g.name for g in grasps]
-        if len(set(names)) != len(names):
-            raise ValueError(f"{path}: grasp names must be unique, got {names}")
-    return replace(
-        base,
-        cube=config_file.update(base.cube, data.get("cube"), f"{path}: cube"),
-        repetitions=int(data.get("repetitions", base.repetitions)),
-        grasps=grasps,
-        demo=config_file.update(base.demo, data.get("demo"), f"{path}: demo"),
-        sensor=config_file.update(base.sensor, sensor_values, f"{path}: sensor"),
+    config_file.check_sections(data, [f.name for f in fields(base)], path)
+    values = {}
+    for f in fields(base):
+        if f.name not in data:
+            continue
+        current, section = getattr(base, f.name), data[f.name]
+        where = f"{path}: {f.name}"
+        if f.name == "grasps":
+            values[f.name] = _grasps(section, path)
+        elif is_dataclass(current):
+            section = dict(section or {})
+            if "calibration_path" in section:
+                section["calibration_path"] = config_file.resolve_path(section["calibration_path"], path)
+            values[f.name] = config_file.update(current, section, where)
+        else:
+            try:
+                values[f.name] = type(current)(section)
+            except (TypeError, ValueError):
+                raise ValueError(f"{where}: expected a {type(current).__name__}, got {section!r}") from None
+    return replace(base, **values)
+
+
+def _grasps(section, path) -> tuple[Grasp, ...]:
+    from pywg import config as config_file
+
+    if not isinstance(section, list) or not section:
+        raise ValueError(f"{path}: grasps must be a non-empty list")
+    for k, g in enumerate(section):
+        if not isinstance(g, dict) or "name" not in g or "depth" not in g:
+            raise ValueError(f"{path}: grasps[{k}] needs at least a name and a depth, got {g!r}")
+    grasps = tuple(
+        config_file.update(Grasp(name="", depth=0.0), g, f"{path}: grasps[{k}]") for k, g in enumerate(section)
     )
+    names = [g.name for g in grasps]
+    if len(set(names)) != len(names):
+        raise ValueError(f"{path}: grasp names must be unique, got {names}")
+    return grasps
 
 
 def _json_default(value):
@@ -705,7 +751,9 @@ def _submodule_commit() -> str | None:
     from touch import WAVEGUIDE_REPO
 
     try:
-        out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=WAVEGUIDE_REPO, capture_output=True, text=True, timeout=5)
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=WAVEGUIDE_REPO, capture_output=True, text=True, timeout=5
+        )
         return out.stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -715,14 +763,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, help="YAML settings file (see DemoSettings); options below win over it")
     # The file's values are the defaults of the options below: read it first
-    known, _ = parser.parse_known_args()
+    pre = argparse.ArgumentParser(add_help=False)  # Without -h: --help then lists every option
+    pre.add_argument("--config", type=Path)
+    known, _ = pre.parse_known_args()
     try:
         settings = load_settings(known.config)
     except (OSError, ValueError, TypeError) as e:
         parser.exit(1, f"Error in --config: {e}\n")
     names = [g.name for g in settings.grasps]
     parser.add_argument("--grasps", nargs="+", choices=names, default=names, help="positions to do (default: all)")
-    parser.add_argument("--repetitions", type=int, default=settings.repetitions, help=f"rounds over the grasps ({settings.repetitions})")
+    parser.add_argument(
+        "--repetitions", type=int, default=settings.repetitions, help=f"rounds over the grasps ({settings.repetitions})"
+    )
     parser.add_argument("--dump-config", action="store_true", help="print the settings as YAML and exit")
     parser.add_argument("--surface-only", action="store_true", help="steps 1-2 only (find the cube top)")
     parser.add_argument("--no-home", action="store_true", help="start from where the arm is, not from home")
@@ -774,7 +826,9 @@ def main():
         from pywg import config as config_file
 
         # The settings used (after the command line), and the file as written
-        (run_dir / "settings.yaml").write_text(config_file.dump({f.name: getattr(settings, f.name) for f in fields(settings)}))
+        (run_dir / "settings.yaml").write_text(
+            config_file.dump({f.name: getattr(settings, f.name) for f in fields(settings)})
+        )
         if args.config is not None:
             shutil.copy2(args.config, run_dir / f"config_{args.config.name}")
         print(f"Recording to {logger.run_dir}")
