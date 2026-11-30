@@ -180,6 +180,7 @@ prints what is in effect; a recorded run keeps it as `settings.yaml`.
 | --- | --- | --- | --- |
 | Objects (blind): centre, width, top, shape, grasps | `objects.<name>.xy`, `.size`, `.top`, `.shape`, `.grasps` | `--top` (the selected object's) | `GraspObject` (`wg_gripper_demo_blind.py`) |
 | Object grasped (blind) | `blind.object` | `--object` | `cube` |
+| Hole layout (which holes are on each finger face / the fingertips) | `layout` (`auto`: from the calibration's holes; `gripper_14`: 7 per face, no fingertips; `gripper_29`) | | `holes.py` (`LAYOUTS`; add one for a new waveguide) |
 | Cube centre, side (main) | `cube.xy`, `cube.size` | | `CUBE_XY`, `CUBE_SIZE` (`wg_gripper_demo.py`) |
 | Cube top guess (main) | `cube.top_guess` | | `CUBE_TOP_GUESS` |
 | Grasp positions | blind: `objects.<name>.grasps`; main: `grasps:` (`name`, `depth`, `yaw_deg`, `lateral`; blind: `width`) | `--grasps <names>` picks some | `GRASPS` |

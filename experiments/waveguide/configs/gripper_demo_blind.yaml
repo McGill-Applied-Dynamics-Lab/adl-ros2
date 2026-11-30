@@ -18,13 +18,13 @@ objects:
     grasps:
       - {name: center_d20, depth: 0.02}
       - {name: center_d30, depth: 0.03}
-      - {name: center_d50, depth: 0.05}
-      # - {name: lateral_d20, depth: 0.020, lateral: 0.025}
-      # - {name: lateral_d30, depth: 0.03, lateral: 0.025}
-      # - {name: lateral_d50, depth: 0.05, lateral: 0.025}
-      # - {name: lateral2_d20, depth: 0.020, lateral: -0.025}
-      # - {name: lateral2_d30, depth: 0.03, lateral: -0.025}
-      # - {name: lateral2_d50, depth: 0.05, lateral: -0.025}
+      - {name: center_d52, depth: 0.052}
+      - {name: lateral_d20, depth: 0.020, lateral: 0.025}
+      - {name: lateral_d30, depth: 0.03, lateral: 0.025}
+      - {name: lateral_d52, depth: 0.052, lateral: 0.025}
+      - {name: lateral2_d20, depth: 0.020, lateral: -0.025}
+      - {name: lateral2_d30, depth: 0.03, lateral: -0.025}
+      - {name: lateral2_d52, depth: 0.052, lateral: -0.025}
   # cylinder:             # an example: uncomment, measure, then --object cylinder
   #   xy: [0.55, 0.0]
   #   size: 0.04
@@ -36,13 +36,17 @@ objects:
 
 repetitions: 3          # rounds over the object's grasps
 
+# Where the holes are (holes.py): auto (the layout with the calibration's holes: 14 -> gripper_14, 7 per finger
+# face; 29 -> gripper_29, with fingertip holes), or a name of holes.LAYOUTS
+layout: auto
+
 blind:                  # BlindConfig (wg_gripper_demo_blind.py): every field can be set here
   object: cube          # the object grasped (--object)
   move_speed: 0.05      # arm moves between poses
   descend_speed: 0.02   # from above the object down to the grasp depth
   clearance: 0.03       # above the object's top between grasps
   grasp_speed: 0.01     # closing on the object
-  grasp_force: 5.0     # N, held on the object
+  grasp_force: 2.0     # N, held on the object
   grasp_epsilon: 0.01   # the grasp succeeds if the fingers stop within this of the object's width
   hold_s: 2.0
   start_quiet_s: 2.0    # quiet window at the start (gripper open, in the air)

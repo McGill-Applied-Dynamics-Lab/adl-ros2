@@ -32,14 +32,13 @@ Q quit. Click or drag in the plots to move the cursor.
 import argparse
 import json
 import time
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 import numpy as np
+from holes import HoleGroup, HoleLayout, layout_for
 
 BACKGROUNDS = ("quiet", "recorded", "start")
-GROUPS = (("faces 1-10", range(1, 11), "#0072B2"), ("tips 11-19", range(11, 20), "#E69F00"),
-          ("faces 20-29", range(20, 30), "#CC79A7"))
 TOUCH, QUIET_COLOR, GRASP_COLOR = "#D55E00", (120, 120, 120, 50), (213, 94, 0, 40)
 
 
@@ -120,6 +119,7 @@ class RunData:
     events: list  # [(t, phase, message)]
     width_t: np.ndarray  # Gripper width samples
     width: np.ndarray  # [m]
+    layout: dict | None = None  # The hole layout the run recorded (holes.HoleLayout.as_dict), if any
 
     @property
     def duration(self) -> float:
@@ -164,7 +164,19 @@ def load_gripper_run(run_dir) -> RunData:
     state = [s for s in run.get("robot/state", []) if s.get("gripper_width") is not None]
     width_t = stack(state, "t_mono") - t0 if state else np.empty(0)
     width = stack(state, "gripper_width") if state else np.empty(0)
-    return RunData(run_dir, t0, t_mono - t0, frames, sorted(quiet), backgrounds, trials, events, width_t, width)
+    layout = None
+    metadata = run_dir / "metadata.json"
+    if metadata.exists():
+        layout = json.loads(metadata.read_text()).get("layout")
+    return RunData(run_dir, t0, t_mono - t0, frames, sorted(quiet), backgrounds, trials, events, width_t, width, layout)
+
+
+def run_layout(run: RunData, hole_ids) -> HoleLayout:
+    """The run's hole layout (recorded in its metadata), else the one matching the calibration's holes."""
+    if run.layout:
+        groups = tuple(HoleGroup(g["name"], tuple(g["holes"]), g["role"]) for g in run.layout["groups"])
+        return HoleLayout(run.layout.get("name", "recorded"), groups)
+    return layout_for("auto", hole_ids)
 
 
 # --- Processing
@@ -175,6 +187,7 @@ class Processed:
     explained: np.ndarray  # (m,)
     hole_ids: list
     segments: list  # [(from t, label)] of the backgrounds used
+    groups: list = field(default_factory=list)  # (name, holes, colour) of the hole groups (holes.HoleLayout)
 
     def covered(self, k: int, threshold: float) -> list:
         return [h for h, a in zip(self.hole_ids, self.amplitudes[k]) if a > threshold]
@@ -227,7 +240,7 @@ def process(run: RunData, cal: dict, cfg: ProcessingConfig) -> Processed:
     holes = len(est.hole_ids)
     return Processed(
         np.asarray(t), np.asarray(amplitudes).reshape(-1, holes), np.asarray(explained), list(est.hole_ids),
-        [(s[0], s[2]) for s in segments],
+        [(s[0], s[2]) for s in segments], run_layout(run, est.hole_ids).plot_groups(),
     )
 
 
@@ -340,8 +353,10 @@ def _draw_heatmap(ax, processed: Processed, cfg: ProcessingConfig):
         aspect="auto", origin="lower", cmap=cmap, vmin=0, vmax=cfg.max_amplitude, interpolation="nearest",
         extent=(t[0], t[-1], 0.5, len(processed.hole_ids) + 0.5),
     )
-    for _, holes, _ in GROUPS[:-1]:
-        ax.axhline(max(holes) + 0.5, color="#8C8C8C", lw=0.8)
+    for _, holes, _ in processed.groups[:-1]:  # Lines between the groups (of the calibration's holes)
+        if max(holes) not in processed.hole_ids:
+            continue
+        ax.axhline(processed.hole_ids.index(max(holes)) + 1.5, color="#8C8C8C", lw=0.8)
     ax.set_ylabel("Hole")
     # In an inset outside the axes: the heatmap keeps the width of the plots below it, so their times line up
     ax.figure.colorbar(image, cax=ax.inset_axes([1.01, 0.0, 0.012, 1.0]), label="Amplitude")
@@ -386,7 +401,7 @@ def export_video(path, run: RunData, processed: Processed, settings: ReplaySetti
     ax_bars.set_xticks(x[::5], [str(h) for h in processed.hole_ids[::5]])
     ax_bars.set_xlabel("Hole")
     ax_bars.set_ylabel("Amplitude")
-    color_of = {h: c for _, holes, c in GROUPS for h in holes}
+    color_of = {h: c for _, holes, c in processed.groups for h in holes}
     if video:
         ax_video = fig.add_subplot(grid[:, 0])
         ax_video.axis("off")
@@ -468,7 +483,7 @@ def view(run: RunData, settings_loader, video_path=None) -> None:
     )
     threshold_line = pg.InfiniteLine(angle=0, pen=pg.mkPen(TOUCH, style=QtCore.Qt.PenStyle.DashLine))
     bars_plot.addItem(threshold_line)
-    color_of = {h: c for _, holes, c in GROUPS for h in holes}
+    color_of = {h: c for _, holes, c in processed.groups for h in holes}
     cursors = [pg.InfiniteLine(0.0, angle=90, movable=True, pen=pg.mkPen(TOUCH, width=2)) for _ in range(2)]
     heat.addItem(cursors[0])
     width_plot.addItem(cursors[1])

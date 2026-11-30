@@ -48,6 +48,7 @@ from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 
 import numpy as np
+from holes import LAYOUTS, HoleLayout, layout_for
 from scipy.spatial.transform import Rotation
 from touch import (
     PywgConfig,
@@ -67,9 +68,12 @@ CUBE_SIZE = 0.050  # m, side of the cube (faces aligned with the fingers at yaw 
 CUBE_TOP_GUESS = 0.21
 REPETITIONS = 3  # Rounds over GRASPS
 
-BOTTOM_HOLES = frozenset(range(7, 7))  # On the fingertips: the surface contact
-FACE_HOLES = frozenset(range(1, 7)) | frozenset(range(7, 15))  # On the inner faces of the fingers
-TERMINAL_ALIASES = {"bottom": (15,), "face": (5, 25)}  # --input terminal: names for the contacts to type
+# Where the holes are (holes.py): the layout of the calibration (`layout: auto`) or a named one. The names below are
+# the first waveguide's (29 holes), the default of CubeExplorer
+DEFAULT_LAYOUT = LAYOUTS["gripper_29"]
+BOTTOM_HOLES = DEFAULT_LAYOUT.bottom  # On the fingertips: the surface contact
+FACE_HOLES = DEFAULT_LAYOUT.face  # On the inner faces of the fingers
+TERMINAL_ALIASES = DEFAULT_LAYOUT.terminal_aliases()  # --input terminal: names for the contacts to type
 MIN_Z = 0.05  # m, fr3_pose_controller workspace.min z (configs/controllers/fr3_pose/default.yaml): goals are clipped
 
 
@@ -260,10 +264,12 @@ class CubeExplorer:
     trials."""
 
     def __init__(
-        self, robot, gripper, touch: TouchSource, cfg: GripperDemoConfig = CFG, recorder=None, cube: Cube = CUBE
+        self, robot, gripper, touch: TouchSource, cfg: GripperDemoConfig = CFG, recorder=None, cube: Cube = CUBE,
+        layout: HoleLayout = DEFAULT_LAYOUT,
     ):
         self.robot, self.gripper, self.touch, self.cfg = robot, gripper, touch, cfg
-        self.recorder, self.cube = recorder, cube
+        self.recorder, self.cube, self.layout = recorder, cube, layout
+        self.bottom, self.face = layout.bottom, layout.face  # The fingertip and face holes
         self.mover = PoseMover(robot, cfg) if robot is not None else None
         self.top_z: float | None = None
         self.start_orientation: Rotation | None = None
@@ -317,13 +323,12 @@ class CubeExplorer:
         age = getattr(self.gripper, "joint_state_age", None)
         return f"width {width * 1e3:.1f} mm" + ("" if age is None else f" ({age * 1e3:.0f} ms old)")
 
-    @staticmethod
-    def _holes_text(frame: TouchFrame) -> str:
+    def _holes_text(self, frame: TouchFrame) -> str:
         covered = frame.covered
         return (
-            f"covered {sorted(covered) or '-'} (faces {sorted(covered & FACE_HOLES) or '-'}, "
-            f"tips {sorted(covered & BOTTOM_HOLES) or '-'}), peak faces {frame.peak_amplitude(FACE_HOLES):.2f} "
-            f"tips {frame.peak_amplitude(BOTTOM_HOLES):.2f}, data {(time.monotonic() - frame.t) * 1e3:.0f} ms old"
+            f"covered {sorted(covered) or '-'} (faces {sorted(covered & self.face) or '-'}, "
+            f"tips {sorted(covered & self.bottom) or '-'}), peak faces {frame.peak_amplitude(self.face):.2f} "
+            f"tips {frame.peak_amplitude(self.bottom):.2f}, data {(time.monotonic() - frame.t) * 1e3:.0f} ms old"
         )
 
     # --- Gripper
@@ -416,22 +421,22 @@ class CubeExplorer:
         self.event("surface_close", "Closing the gripper for the surface search")
         self._gripper_to(cfg.closed_width, cfg.fast_speed)
         frame = self._background("closed, above the cube")
-        if frame.covered_any(BOTTOM_HOLES):
-            raise RuntimeError(f"Bottom holes {sorted(frame.covered & BOTTOM_HOLES)} covered in the air")
+        if frame.covered_any(self.bottom):
+            raise RuntimeError(f"Bottom holes {sorted(frame.covered & self.bottom)} covered in the air")
 
         z_end = self.cube.top_guess - cfg.search_below
         self.event(
             "surface_search",
-            f"Stepping down {cfg.search_step * 1e3:.1f} mm per goal to z = {z_end:.3f} m until holes {sorted(BOTTOM_HOLES)}",
+            f"Stepping down {cfg.search_step * 1e3:.1f} mm per goal to z = {z_end:.3f} m until holes {sorted(self.bottom)}",
             z_start=start[2],
             z_end=z_end,
             step=cfg.search_step,
         )
-        found = self.step_down(start, z_end, self.start_orientation, cfg.search_step, BOTTOM_HOLES)
+        found = self.step_down(start, z_end, self.start_orientation, cfg.search_step, self.bottom)
         if found is None:
             raise RuntimeError(f"No contact down to z = {z_end:.3f} m: is the cube there (cube xy, top_guess)?")
         frame, top = found
-        holes = sorted(frame.covered & BOTTOM_HOLES)
+        holes = sorted(frame.covered & self.bottom)
         self.event(
             "surface_contact",
             f"Cube top at z = {top[2]:.4f} m (holes {holes}, commanded z {self.mover.target[2]:.4f} m)",
@@ -496,9 +501,9 @@ class CubeExplorer:
         self.event("grasp_down", f"Down to z = {target[2]:.4f} m ({grasp.depth * 1e3:.0f} mm under the top)")
         approach = np.array([target[0], target[1], max(target[2], self.top_z + cfg.grasp_approach)])
         self.mover.move(approach, orientation)
-        landed = self.step_down(approach, target[2], orientation, cfg.grasp_step, BOTTOM_HOLES)
-        if landed is not None or self._frame().covered_any(BOTTOM_HOLES):
-            holes = sorted((landed[0] if landed else self._frame()).covered & BOTTOM_HOLES)
+        landed = self.step_down(approach, target[2], orientation, cfg.grasp_step, self.bottom)
+        if landed is not None or self._frame().covered_any(self.bottom):
+            holes = sorted((landed[0] if landed else self._frame()).covered & self.bottom)
             raise RuntimeError(f"Bottom holes {holes} covered: a finger is on the cube")
 
         fast = width + cfg.fast_margin
@@ -506,11 +511,11 @@ class CubeExplorer:
         print(f"  waveguide before closing: {self._holes_text(self._frame())}")
         # Watched too: with a wrong CUBE_SIZE the fast close would squeeze the cube
         early, frame = self.close_until(
-            fast, cfg.fast_speed, lambda f: f.covered_any(FACE_HOLES), "a face hole (early)"
+            fast, cfg.fast_speed, lambda f: f.covered_any(self.face), "a face hole (early)"
         )
         if early:
             raise RuntimeError(
-                f"Face holes {sorted(frame.covered & FACE_HOLES)} covered during the fast close to {fast * 1e3:.1f} mm: is the cube size ({self.cube.size * 1e3:.0f} mm) right?"
+                f"Face holes {sorted(frame.covered & self.face)} covered during the fast close to {fast * 1e3:.1f} mm: is the cube size ({self.cube.size * 1e3:.0f} mm) right?"
             )
 
         stop_width = max(width - cfg.contact_overtravel, self.gripper.min_width)
@@ -520,7 +525,7 @@ class CubeExplorer:
             stop_width=stop_width,
         )
         contact, frame = self.close_until(
-            stop_width, cfg.contact_speed, lambda f: f.covered_any(FACE_HOLES), "a face hole"
+            stop_width, cfg.contact_speed, lambda f: f.covered_any(self.face), "a face hole"
         )
         if not contact:
             raise RuntimeError(f"No contact down to {stop_width * 1e3:.1f} mm")
@@ -584,6 +589,11 @@ class CubeExplorer:
 
     # --- Sequence
     def run(self, grasps: tuple[Grasp, ...], repetitions: int, surface_only: bool = False) -> list[Trial]:
+        if not self.bottom:
+            raise RuntimeError(
+                f"The hole layout {self.layout.name} has no fingertip holes: the surface search needs them "
+                "(wg_gripper_demo_blind.py works without)"
+            )
         self.mover.activate()
         self.start_orientation = self.robot.end_effector_pose.orientation  # Top-down, as at home
         self.event(
@@ -624,7 +634,9 @@ def robot_state(robot, gripper) -> dict:
     }
 
 
-def run_with_live_plot(sequence: Callable[[], None], explorer, touch, hole_ids, robot, gripper, camera=None) -> None:
+def run_with_live_plot(
+    sequence: Callable[[], None], explorer, touch, hole_ids, robot, gripper, camera=None, groups=None
+) -> None:
     """`sequence` in a background thread, with the live plot (`gripper_live_plot.show`) in this one (Qt needs the main
     thread). Closing the window (or Ctrl+C) stops the sequence at its next waveguide check; its error is raised here."""
     import gripper_live_plot  # Qt, only needed here
@@ -656,7 +668,7 @@ def run_with_live_plot(sequence: Callable[[], None], explorer, touch, hole_ids, 
     thread.start()
     try:
         gripper_live_plot.show(
-            touch, hole_ids, status, done, lambda: getattr(touch, "threshold", 0.0) or 0.5, camera=camera
+            touch, hole_ids, status, done, lambda: getattr(touch, "threshold", 0.0) or 0.5, camera=camera, groups=groups
         )
     finally:
         explorer.stop_requested.set()
@@ -670,7 +682,7 @@ def run_with_live_plot(sequence: Callable[[], None], explorer, touch, hole_ids, 
 
 
 def _hole_ids(input_: str, cfg_touch) -> list[int]:
-    """The holes of the calibration (pywg), or 1-29 (terminal)."""
+    """The holes of the calibration (pywg), or 1-29 (terminal: the first waveguide)."""
     if input_ != "pywg":
         return list(range(1, 30))
     with np.load(cfg_touch.calibration_path) as cal:
@@ -686,6 +698,7 @@ class DemoSettings:
     grasps: tuple[Grasp, ...] = GRASPS
     demo: GripperDemoConfig = CFG
     sensor: PywgConfig = PywgConfig()
+    layout: str = "auto"  # holes.py: a name of LAYOUTS, or auto (the layout with the calibration's holes)
 
 
 def load_settings(path=None, base=DemoSettings()):
@@ -800,6 +813,11 @@ def main():
         return
     if args.input == "pywg" and not cfg_touch.calibration_path.exists():
         parser.exit(1, f"Error: no calibration at {cfg_touch.calibration_path} (--sensor-calibration)\n")
+    try:
+        layout = layout_for(settings.layout, _hole_ids(args.input, cfg_touch))
+    except ValueError as e:
+        parser.exit(1, f"Error: {e}\n")
+    print(f"Hole layout {layout.name}: " + ", ".join(f"{g.name} ({g.role})" for g in layout.groups))
 
     import recording
     from arm_client.gripper.franka_hand import Gripper
@@ -815,7 +833,7 @@ def main():
             "cube": asdict(cube),
             "repetitions": settings.repetitions,
             "grasps": [asdict(g) for g in grasps],
-            "holes": {"bottom": sorted(BOTTOM_HOLES), "face": sorted(FACE_HOLES)},
+            "layout": layout.as_dict(),
             "pywg_commit": _submodule_commit(),
         }
         logger = recording.start_logger("gripper", args.notes, json.loads(json.dumps(metadata, default=_json_default)))
@@ -838,8 +856,8 @@ def main():
     if args.input == "pywg":
         touch = PywgTouchSource(cfg_touch, listener=recorder)
     else:
-        touch = TerminalTouchSource(TERMINAL_ALIASES)
-    explorer = CubeExplorer(robot, gripper, touch, cfg, recorder, cube)
+        touch = TerminalTouchSource(layout.terminal_aliases())
+    explorer = CubeExplorer(robot, gripper, touch, cfg, recorder, cube, layout)
 
     def sequence():
         robot.wait_until_ready()
@@ -859,7 +877,7 @@ def main():
     try:
         if args.live_plot:
             hole_ids = _hole_ids(args.input, cfg_touch)
-            run_with_live_plot(sequence, explorer, touch, hole_ids, robot, gripper)
+            run_with_live_plot(sequence, explorer, touch, hole_ids, robot, gripper, groups=layout.plot_groups())
         else:
             sequence()
     except KeyboardInterrupt:

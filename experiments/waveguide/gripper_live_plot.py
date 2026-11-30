@@ -50,12 +50,15 @@ def show(
     history_s: float = 10.0,
     max_amplitude: float = 1.5,
     camera=None,
+    groups=None,
 ) -> None:
     """The live plot (see the module docstring), refreshed at ~30 Hz until the window is closed (or Ctrl+C).
-    `status()`: {"message", "width" [m], "z" [m]} (None where not known). `stop_event` set: the demo ended (the
+    `status()`: {"message", "width" [m], "z" [m]} (None where not known). `groups`: (name, holes, colour) of the hole
+    groups (holes.HoleLayout.plot_groups; default `GROUPS`, the 29-hole waveguide; a colour: hex, or a PlotStyle key). `stop_event` set: the demo ended (the
     window stays open, to look at the last data)."""
     tools = _PlotTools(style, "Waveguide gripper demo")
     pg, QtCore, c, app = tools.pg, tools.QtCore, tools.c, tools.app
+    groups = [(name, tuple(holes), c.get(color, color)) for name, holes, color in (groups or GROUPS)]
     hole_ids = [int(i) for i in hole_ids] if touch is not None else []
     x = np.arange(len(hole_ids))
 
@@ -88,17 +91,17 @@ def show(
     bars_plot.setYRange(0.0, max_amplitude, padding=0.02)
     bars_plot.setXRange(-0.6, len(hole_ids) - 0.4, padding=0.0)
     bars_plot.getAxis("bottom").setTicks([[(k, str(i)) for k, i in enumerate(hole_ids) if i % 5 == 0 or i == hole_ids[0]]])
-    group_of = {i: color for _, holes, color in GROUPS for i in holes}
-    group_brushes = [pg.mkBrush(tools.tint(c[group_of.get(i, "muted")], 170)) for i in hole_ids]
+    group_of = {i: color for _, holes, color in groups for i in holes}
+    group_brushes = [pg.mkBrush(tools.tint(group_of.get(i, c["muted"]), 170)) for i in hole_ids]
     touch_brush = pg.mkBrush(c["touch"])
     bars = pg.BarGraphItem(x=x, height=np.zeros(len(x)), width=0.8, brushes=group_brushes, pen=pg.mkPen(None))
     bars_plot.addItem(bars)
     threshold_line = pg.InfiniteLine(angle=0, pen=tools.pen(c["touch"], width=1.5, dashed=True))
     bars_plot.addItem(threshold_line)
-    for name, holes, color in GROUPS:
+    for name, holes, color in groups:
         ks = [k for k, i in enumerate(hole_ids) if i in holes]
         if ks:
-            label = tools.text_item(name, c[color], anchor=(0.5, 0.0), font_=tools.small_font)
+            label = tools.text_item(name, color, anchor=(0.5, 0.0), font_=tools.small_font)
             label.setPos((ks[0] + ks[-1]) / 2, max_amplitude)
             bars_plot.addItem(label)
 
@@ -114,7 +117,7 @@ def show(
     history_plot.setXRange(-history_s, 0.0, padding=0.0)
     history_plot.setYRange(0, len(hole_ids), padding=0.0)
     history_plot.getAxis("left").setTicks([[(k + 0.5, str(i)) for k, i in enumerate(hole_ids) if i % 5 == 0 or i == hole_ids[0]]])
-    for name, holes, color in GROUPS[:-1]:  # Lines between the groups
+    for name, holes, color in groups[:-1]:  # Lines between the groups
         ks = [k for k, i in enumerate(hole_ids) if i in holes]
         if ks:
             history_plot.addItem(pg.InfiniteLine(pos=ks[-1] + 1, angle=0, pen=tools.pen(c["muted"], width=1)))

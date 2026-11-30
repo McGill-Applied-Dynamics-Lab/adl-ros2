@@ -10,6 +10,10 @@ cube:
 
 repetitions: 3          # rounds over the grasps
 
+# Where the holes are (holes.py): auto (from the calibration's holes) or a name of holes.LAYOUTS. This demo needs
+# fingertip holes (gripper_29) for its surface search; gripper_14 (7 per finger face, no fingertips): use the blind demo
+layout: auto
+
 # The grasp positions (replaces the whole list): depth below the measured top, yaw_deg about the base z (45: on two
 # edges), lateral offset along the hand x (across the fingers). --grasps <names> picks some of them.
 grasps:

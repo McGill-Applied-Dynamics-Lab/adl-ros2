@@ -46,14 +46,13 @@ from pathlib import Path
 
 import numpy as np
 from camera import CameraConfig, D435Recorder
+from holes import layout_for
 from scipy.spatial.transform import Rotation
 from server_watch import ServerLost, ServerWatch, ask_continue
 from touch import PywgConfig, PywgTouchSource, add_pywg_args, pywg_config
 from wg_gripper_demo import (
-    BOTTOM_HOLES,
     CUBE_SIZE,
     CUBE_XY,
-    FACE_HOLES,
     GRASPS,
     REPETITIONS,
     Grasp,
@@ -133,6 +132,7 @@ class BlindSettings:
     blind: BlindConfig = BlindConfig()
     # The robot does not use the sensor: on the PC (live plot), nothing sent to the Teensy
     sensor: PywgConfig = PywgConfig(processing="pc", teensy_maps=False)
+    layout: str = "auto"  # holes.py: a name of LAYOUTS, or auto (the layout with the calibration's holes)
 
     @property
     def selected(self) -> GraspObject:
@@ -172,6 +172,7 @@ def load_blind_settings(path=None, base: BlindSettings = BlindSettings()) -> Bli
         base,
         objects=objects,
         repetitions=int(data.get("repetitions", base.repetitions)),
+        layout=str(data.get("layout", base.layout)),
         blind=config.update(base.blind, data.get("blind"), f"{path}: blind"),
         sensor=config.update(base.sensor, sensor, f"{path}: sensor"),
     )
@@ -501,6 +502,11 @@ def main():
         parser.exit(1, "Error: --camera saves the video in the run folder: not with --no-record\n")
     if not args.no_sensor and not cfg_touch.calibration_path.exists():
         parser.exit(1, f"Error: no calibration at {cfg_touch.calibration_path} (--sensor-calibration)\n")
+    try:
+        layout = layout_for(settings.layout, _hole_ids("terminal" if args.no_sensor else "pywg", cfg_touch))
+    except ValueError as e:
+        parser.exit(1, f"Error: {e}\n")
+    print(f"Hole layout {layout.name}: " + ", ".join(f"{g.name} ({g.role})" for g in layout.groups))
 
     import recording
     from arm_client.gripper.franka_hand import Gripper
@@ -516,7 +522,7 @@ def main():
             "blind": asdict(settings.blind),
             "teensy": None if args.no_sensor else asdict(cfg_touch),
             "repetitions": settings.repetitions,
-            "holes": {"bottom": sorted(BOTTOM_HOLES), "face": sorted(FACE_HOLES)},
+            "layout": layout.as_dict(),
             "pywg_commit": _submodule_commit(),
         }
         logger = recording.start_logger(
@@ -559,7 +565,9 @@ def main():
             recorder.event("camera", "Camera started", video=camera.video_path.name, frames=camera.csv_path.name)
         if args.live_plot:  # The sensor panels (unless --no-sensor) and the camera (with --camera)
             hole_ids = None if touch is None else _hole_ids("pywg", cfg_touch)
-            run_with_live_plot(sequence, grasper, touch, hole_ids, robot, gripper, camera=camera)
+            run_with_live_plot(
+                sequence, grasper, touch, hole_ids, robot, gripper, camera=camera, groups=layout.plot_groups()
+            )
         else:
             sequence()
     except KeyboardInterrupt:
