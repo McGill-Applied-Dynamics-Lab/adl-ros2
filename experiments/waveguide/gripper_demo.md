@@ -171,6 +171,8 @@ $R $RUN --save overview.png --no-show                     # one figure of the wh
 - **Viewer**: Space play/pause, Left/Right a frame (Shift: 1 s), Home/End, click or drag to move the cursor, R
   reload the config and process again, Q quit. Grey: quiet windows; orange: grasps (closing to opening).
 - **Results** in `<run>/replay/`: `processed.npz` (t, amplitudes, explained, hole_ids) and `settings.yaml`.
+- **Videos of the experiments** (each grasp's video, next to the gripper drawing; syncing a video by hand):
+  `analysis/` (see `analysis/README.md`).
 
 ## 7. Where to change things
 

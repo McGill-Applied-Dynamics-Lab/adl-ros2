@@ -120,6 +120,9 @@ class RunData:
     width_t: np.ndarray  # Gripper width samples
     width: np.ndarray  # [m]
     layout: dict | None = None  # The hole layout the run recorded (holes.HoleLayout.as_dict), if any
+    t0_wall: float | None = None  # Wall time (s since the epoch) of the run start
+    position_t: np.ndarray = field(default_factory=lambda: np.empty(0))  # End-effector position samples
+    position: np.ndarray = field(default_factory=lambda: np.empty((0, 3)))  # (n, 3) measured, base frame [m]
 
     @property
     def duration(self) -> float:
@@ -164,11 +167,17 @@ def load_gripper_run(run_dir) -> RunData:
     state = [s for s in run.get("robot/state", []) if s.get("gripper_width") is not None]
     width_t = stack(state, "t_mono") - t0 if state else np.empty(0)
     width = stack(state, "gripper_width") if state else np.empty(0)
+    moving = [s for s in run.get("robot/state", []) if s.get("position") is not None]
+    position_t = stack(moving, "t_mono") - t0 if moving else np.empty(0)
+    position = np.array([s["position"] for s in moving], dtype=float).reshape(-1, 3)
     layout = None
     metadata = run_dir / "metadata.json"
     if metadata.exists():
         layout = json.loads(metadata.read_text()).get("layout")
-    return RunData(run_dir, t0, t_mono - t0, frames, sorted(quiet), backgrounds, trials, events, width_t, width, layout)
+    return RunData(
+        run_dir, t0, t_mono - t0, frames, sorted(quiet), backgrounds, trials, events, width_t, width, layout,
+        float(raw[0]["ts"]) if "ts" in raw[0] else None, position_t, position,
+    )
 
 
 def run_layout(run: RunData, hole_ids) -> HoleLayout:
