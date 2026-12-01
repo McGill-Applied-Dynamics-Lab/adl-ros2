@@ -125,6 +125,7 @@ A grasp that fails while the server is alive stays a `missed`. The sensor and th
 pause. A loss outside a grasp (start, homing) stops and saves the run.
 
 ## 5. Main demo, the sensor in the loop (`wg_gripper_demo.py`)
+**This was not run**
 
 Config: `experiments/waveguide/configs/gripper_demo.yaml`. Set `cube.xy`, `cube.size`, `cube.top_guess` (within
 ±3 cm), `sensor.calibration_path`.
@@ -143,7 +144,7 @@ The prints while the gripper closes (every 0.2 s: width, covered holes, peak amp
 it stops or not. `Face holes [...] covered during the fast close`: `cube.size` too small, or false contacts
 (`sensor.threshold`, the background). It never stops: the covered holes are not face holes (see the prints).
 
-## 5b. Offline processing (`replay_gripper.py`)
+## 6. Offline processing (`replay_gripper.py`)
 
 The recorded raw frames do not depend on the calibration nor on the live processing: process them again with any
 settings. Config: `experiments/waveguide/configs/replay.yaml` (sections `processing`, `video`, `export`).
@@ -171,7 +172,7 @@ $R $RUN --save overview.png --no-show                     # one figure of the wh
   reload the config and process again, Q quit. Grey: quiet windows; orange: grasps (closing to opening).
 - **Results** in `<run>/replay/`: `processed.npz` (t, amplitudes, explained, hole_ids) and `settings.yaml`.
 
-## 6. Where to change things
+## 7. Where to change things
 
 Order: the script's defaults, then the YAML (`--config`), then the command line options (they win). `--dump-config`
 prints what is in effect; a recorded run keeps it as `settings.yaml`.
