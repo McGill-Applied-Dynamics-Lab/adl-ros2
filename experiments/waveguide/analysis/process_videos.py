@@ -2,11 +2,14 @@
 drawing (its holes coloured by their amplitude).
 
 Experiments are run folders under $GRIPPER_DATA_DIR (default ~/data/waveguide/gripper_blind), each with its videos in
-videos/ and a processing.yaml (see experiment.py). For each grasp (`grasp/trial`: from `t_start`, the arm above the
+videos/ and a processing.yaml (its videos and offsets); the settings of all of them are in <data dir>/processing.yaml,
+and an experiment's processing.yaml overrides any key of it for itself (see experiment.py). For each grasp (`grasp/trial`: from `t_start`, the arm above the
 object, to `t_end`, back above it, with `clips.pad_*_s` around):
 - processing/videos/<grasp>.mp4: the grasp cut from the video that has all of it, re-encoded at `clips.fps`;
 - processing/side_by_side/<grasp>.mp4: that clip next to the gripper drawing (gripper_drawing.py), the amplitudes of
   the nonneg fit of the raw frames (`processing` section; cached in processing/processed.npz);
+- processing/panel/<grasp>.mp4 and .png (`--steps panel`, not by default): the drawing alone over the grasp, and at
+  the middle of the hold: to check the drawing without a video;
 - processing/grasps.csv: one row per grasp (its trial, the video used, what was made).
 <grasp> is grasp_<index> (two digits), _a<attempt> for a new attempt of the same grasp. Each output has a .json
 beside it with what it was made from: it is skipped while that has not changed (offset, settings, ...), made again
@@ -14,11 +17,13 @@ if it has, always with --force.
 
     P="pixi run -e wg python experiments/waveguide/analysis/process_videos.py"
     $P                                     # the experiments and what is done
-    $P --init 20261130-191252              # a first processing.yaml (videos assigned by time, offsets drafted)
+    $P --init 20261130-191252              # a first processing.yaml (videos assigned by time, offsets drafted), and
+                                           # the shared <data dir>/processing.yaml if there is none
     $P 20261130-191252                     # extract the grasps, then the side-by-side videos
     $P --all                               # every experiment with a processing.yaml
     $P 20261130-191252 --steps extract     # only the clips
     $P 20261130-191252 --grasps 3 12 --force
+    $P 20261130-191252 --grasps 1 --steps panel   # the drawing alone for grasp 1: processing/panel/grasp_01.mp4, .png
 
 The offsets in processing.yaml must be synced first (sync_video.py): the drafts are about a second off.
 """
@@ -34,18 +39,19 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import experiment as ex  # noqa: E402
-from gripper_drawing import GripperPanel  # noqa: E402
+from gripper_drawing import GripperPanel, Trace  # noqa: E402
 
-STEPS = ("extract", "side")
-PHASES = {  # Shown on the side-by-side videos: the step of the grasp (robot/event phases)
-    "grasp_above": "above the object",
-    "quiet": "quiet (background)",
-    "quiet_end": "going down",
-    "grasp_down": "going down",
-    "grasp_close": "closing",
-    "grasped": "closed",
-    "hold": "holding",
-    "release": "opening, going up",
+STEPS = ("extract", "side", "panel")
+DEFAULT_STEPS = ("extract", "side")
+PHASES = {  # Shown on the videos: the step of the grasp (robot/event phases), as the paper figure names them
+    "grasp_above": "Above the cube",
+    "quiet": "Quiet (background)",
+    "quiet_end": "Going down",
+    "grasp_down": "Going down",
+    "grasp_close": "Closing",
+    "grasped": "Holding",
+    "hold": "Holding",
+    "release": "Opening",
 }
 
 
@@ -105,6 +111,102 @@ def extract_clip(exp: ex.Experiment, grasp: ex.Grasp, force: bool = False) -> st
     return f"extracted {writer.n} frames ({start:.1f}-{end:.1f} s, {source.file})"
 
 
+HOLD_SKIP_S = 0.3  # The trace's holes: their mean from this long after the fingers stop closing to the opening
+OPENING_S = 1.0  # The opening shaded this long after the release (the fingers open in about 1 s)
+
+
+def grasp_trace(grasp: ex.Grasp, processed, threshold: float) -> Trace:
+    """The trace of a grasp (as the figure's panel (b)), over its window, time from `t_start`: the holes reported
+    while held (their mean amplitude above `threshold`; else the two strongest), the strongest first. Held: from
+    HOLD_SKIP_S after the fingers stopped closing (`t_closed`) to the opening, else from the closing."""
+    p, trial = processed, grasp.trial
+    keep = (p.t >= grasp.start) & (p.t <= grasp.end)
+    amplitudes = p.amplitudes[keep]
+    number = lambda key: trial.get(key) if isinstance(trial.get(key), (int, float)) else None  # noqa: E731
+    a, b = number("t_closed"), number("t_open")
+    timed = a is not None and b is not None
+    # Held: from HOLD_SKIP_S after the fingers stopped to the opening; else from the closing (no t_closed)
+    start, end = (a + HOLD_SKIP_S if a is not None else number("t_close")), (b if b is not None else number("t_end"))
+    hold = (p.t >= start) & (p.t <= end) if start is not None and end is not None else np.zeros(len(p.t), bool)
+    if hold.any():
+        strength = p.amplitudes[hold].mean(axis=0)
+    else:
+        strength = amplitudes.max(axis=0) if len(amplitudes) else np.zeros(len(p.hole_ids))
+    order = [int(k) for k in np.argsort(-strength)]
+    chosen = [k for k in order if strength[k] > threshold] or order[:2]
+    spans = []
+    close = trial.get("t_close")
+    if timed and isinstance(close, (int, float)):
+        spans = [(close, a, "Closing"), (a, b, "Holding"), (b, b + OPENING_S, "Opening")]
+    t0 = grasp.t_start
+    return Trace(p.t[keep] - t0, [(p.hole_ids[k], amplitudes[:, k]) for k in chosen],
+                 [(x - t0, y - t0, name) for x, y, name in spans])
+
+
+class PanelFrames:
+    """The drawing of one grasp (gripper_drawing.GripperPanel) at any run time, with its text (`side_by_side.text`:
+    "demo", the cube's offset and depth; "debug": the grasp, the time and the step, the reported holes, ...) and its
+    trace (`side_by_side.trace`)."""
+
+    def __init__(self, exp: ex.Experiment, grasp: ex.Grasp, processed, width: int, height: int):
+        drawing, proc, cfg = exp.config.drawing, exp.config.processing, exp.config.side_by_side
+        self.exp, self.grasp, self.processed, self.threshold, self.debug = exp, grasp, processed, proc.threshold, cfg.text == "debug"
+        trace = grasp_trace(grasp, processed, proc.threshold) if cfg.trace else None
+        self.panel = GripperPanel(width, height, exp.legs(), proc.threshold, proc.max_amplitude, drawing.tip,
+                                  exp.tip_holes(), drawing.labels, header_lines=5 if self.debug else 1, trace=trace)
+        phases = [(t, p) for t, p, _ in exp.run.events if p in PHASES]
+        self._phase_t, self._phases = np.array([t for t, _ in phases]), [p for _, p in phases]
+
+    @staticmethod
+    def inputs(exp: ex.Experiment) -> dict:
+        """What the drawing depends on (for the .json beside the outputs)."""
+        return {"processing": ex.plain(exp.config.processing), "drawing": ex.plain(exp.config.drawing),
+                "legs": ex.plain(exp.legs()), "code": _drawing_code()}
+
+    def render(self, t: float, note: str = ""):
+        """The panel at run time `t`; `note`: added to the debug text."""
+        p, grasp, trial = self.processed, self.grasp, self.grasp.trial
+        if not self.debug:
+            k = p.at(t)
+            amplitudes = dict(zip(p.hole_ids, p.amplitudes[k])) if k is not None else {}
+            return self.panel.render(amplitudes, [_position(trial)], t - grasp.t_start)
+        k = p.at(t)
+        amplitudes = dict(zip(p.hole_ids, p.amplitudes[k])) if k is not None else {}
+        reported = p.covered(k, self.threshold) if k is not None else []
+        j = int(np.searchsorted(self._phase_t, t, side="right")) - 1
+        phase = PHASES[self._phases[j]] if j >= 0 else ""
+        title = f"Grasp {trial.get('index', '-')}, round {trial.get('round', '-')}"
+        if trial.get("attempt"):
+            title += f", attempt {trial['attempt']}"
+        status = trial.get("status", "ok")
+        grey = "   ".join(x for x in (self.exp.name, "" if status == "ok" else status[:28], note) if x)
+        lines = [title, _position(trial), f"$t$ = {t - grasp.t_start:5.2f} s   {phase}",
+                 f"Reported: {', '.join(str(h) for h in reported) or 'none'}", grey]
+        return self.panel.render(amplitudes, lines, t - grasp.t_start)
+
+    def close(self) -> None:
+        self.panel.close()
+
+
+def _drawing_code() -> str:
+    """A hash of the drawing's code: the outputs are made again when it changes."""
+    import hashlib
+
+    import gripper_drawing
+
+    return hashlib.sha1(Path(gripper_drawing.__file__).read_bytes()).hexdigest()[:12]
+
+
+def _position(trial: dict) -> str:
+    """The cube's place in the grasp, as the paper figure: "+25 mm offset, 30 mm depth"."""
+    lateral, depth = trial.get("lateral"), trial.get("depth")
+    if not isinstance(lateral, (int, float)) or not isinstance(depth, (int, float)):
+        return str(trial.get("name", ""))
+    offset = round(1e3 * lateral)
+    offset = f"+{offset}" if offset > 0 else "$-$" + str(-offset) if offset < 0 else "0"
+    return f"{offset} mm offset, {round(1e3 * depth)} mm depth"
+
+
 def side_by_side(exp: ex.Experiment, grasp: ex.Grasp, processed, force: bool = False) -> str:
     """processing/side_by_side/<grasp>.mp4 (and .json) from the grasp's clip; returns what was done."""
     clip = exp.out / "videos" / f"{grasp.label}.mp4"
@@ -112,30 +214,21 @@ def side_by_side(exp: ex.Experiment, grasp: ex.Grasp, processed, force: bool = F
     if not clip.exists() or not clip_json.exists():
         return "no clip"
     info = json.loads(clip_json.read_text())
-    cfg, drawing, proc = exp.config.side_by_side, exp.config.drawing, exp.config.processing
+    cfg = exp.config.side_by_side
     out = exp.out / "side_by_side" / f"{grasp.label}.mp4"
     json_path = out.with_suffix(".json")
     inputs = {"clip": info["inputs"], "frames": info["frames"], "synced": info.get("synced"),
-              "processing": ex.plain(proc), "side_by_side": ex.plain(cfg), "drawing": ex.plain(drawing),
-              "fingers": ex.plain(exp.fingers())}
+              "side_by_side": ex.plain(cfg), **PanelFrames.inputs(exp)}
     if not force and _up_to_date(json_path, out, inputs):
         return "up to date"
 
     import cv2
 
-    run, trial = exp.run, grasp.trial
     height = cfg.height - cfg.height % 2
-    panel = GripperPanel(cfg.panel_width, height, exp.fingers(), exp.hole_cm, proc.threshold, proc.max_amplitude,
-                         drawing.tip, drawing.open_width, exp.tip_holes())
-    phases = [(t, p) for t, p, _ in run.events if p in PHASES]
-    phase_t = np.array([t for t, _ in phases])
+    frames = PanelFrames(exp, grasp, processed, cfg.panel_width, height)
+    note = "" if info.get("synced") else "video sync: draft"
     capture = cv2.VideoCapture(str(clip))
     writer = None
-    status = trial.get("status", "")
-    head = [f"{exp.name}   {grasp.label}",
-            f"{trial.get('name', '')}   round {trial.get('round', '-')}"
-            + (f"   attempt {trial['attempt']}" if trial.get("attempt") else "")
-            + ("" if status == "ok" else f"   ({status[:24]})")]
     try:
         i = 0
         while True:
@@ -146,25 +239,13 @@ def side_by_side(exp: ex.Experiment, grasp: ex.Grasp, processed, force: bool = F
             i += 1
             frame = cv2.resize(frame, (int(round(frame.shape[1] * height / frame.shape[0])), height),
                                interpolation=cv2.INTER_AREA)
-            k = processed.at(t)
-            amplitudes = dict(zip(processed.hole_ids, processed.amplitudes[k])) if k is not None else {}
-            covered = processed.covered(k, proc.threshold) if k is not None else []
-            width = float(np.interp(t, run.width_t, run.width)) if len(run.width) else None
-            j = int(np.searchsorted(phase_t, t, side="right")) - 1
-            phase = PHASES[phases[j][1]] if j >= 0 else ""
-            lines = head + [
-                f"t = {t - grasp.t_start:5.2f} s   {phase}",
-                (f"width {width * 1e3:4.1f} mm   " if width is not None else "")
-                + f"covered: {' '.join(str(h) for h in covered) or '-'}",
-            ]
-            if not info.get("synced"):
-                lines.append("video sync: draft (about 1 s)")
-            image = np.concatenate([frame, panel.render(amplitudes, width, lines)], axis=1)
+            image = np.concatenate([frame, frames.render(t, note)], axis=1)
             if writer is None:
                 writer = ex.VideoWriter(out, image.shape[1], image.shape[0], info["fps"], cfg.crf)
             writer.write(image)
     finally:
         capture.release()
+        frames.close()
         if writer is not None:
             writer.close()
     if writer is None:
@@ -172,6 +253,36 @@ def side_by_side(exp: ex.Experiment, grasp: ex.Grasp, processed, force: bool = F
     json_path.write_text(json.dumps({"experiment": exp.name, "grasp": grasp.label, "frames": writer.n,
                                      "inputs": inputs}, indent=1))
     return f"made ({writer.n} frames)"
+
+
+def panel_only(exp: ex.Experiment, grasp: ex.Grasp, processed, force: bool = False) -> str:
+    """processing/panel/<grasp>.mp4: the drawing alone over the grasp (with its pads; no video needed), and
+    <grasp>.png, the middle of the hold: to check the drawing. Returns what was done."""
+    cfg, fps = exp.config.side_by_side, exp.config.clips.fps
+    out = exp.out / "panel" / f"{grasp.label}.mp4"
+    json_path = out.with_suffix(".json")
+    inputs = {"window": [round(grasp.start, 6), round(grasp.end, 6)], "fps": fps, "side_by_side": ex.plain(cfg),
+              **PanelFrames.inputs(exp)}
+    if not force and _up_to_date(json_path, out, inputs):
+        return "up to date"
+
+    import cv2
+
+    height = cfg.height - cfg.height % 2
+    frames = PanelFrames(exp, grasp, processed, cfg.panel_width, height)
+    writer = ex.VideoWriter(out, cfg.panel_width, height, fps, cfg.crf)
+    try:
+        for t in np.arange(grasp.start, grasp.end, 1.0 / fps):
+            writer.write(frames.render(t))
+        a, b = grasp.trial.get("t_closed"), grasp.trial.get("t_open")
+        still = (a + b) / 2 if isinstance(a, (int, float)) and isinstance(b, (int, float)) else (grasp.t_start + grasp.t_end) / 2
+        cv2.imwrite(str(out.with_suffix(".png")), frames.render(still))
+    finally:
+        writer.close()
+        frames.close()
+    json_path.write_text(json.dumps({"experiment": exp.name, "grasp": grasp.label, "frames": writer.n,
+                                     "still_s": still, "inputs": inputs}, indent=1))
+    return f"made ({writer.n} frames, still at {still - grasp.t_start:.1f} s)"
 
 
 def write_summary(exp: ex.Experiment, grasps) -> Path:
@@ -208,6 +319,12 @@ def select(grasps, wanted) -> list:
 
 # --- Command line
 def process(exp: ex.Experiment, steps, wanted=(), force: bool = False) -> None:
+    exp.out.mkdir(parents=True, exist_ok=True)
+    from pywg import config
+
+    (exp.out / "settings.yaml").write_text(  # What this experiment is processed with (shared file + its own)
+        "# The settings in effect (defaults, ../../processing.yaml, ../processing.yaml), written by process_videos.py\n"
+        + config.dump(ex.plain(exp.config)))
     unsynced = [v.file for v in exp.config.videos if not v.synced]
     if unsynced:
         print(f"  Not synced (draft offsets, about 1 s): {unsynced}. Run sync_video.py {exp.name}")
@@ -222,10 +339,12 @@ def process(exp: ex.Experiment, steps, wanted=(), force: bool = False) -> None:
         done = []
         if "extract" in steps:
             done.append(f"clip: {extract_clip(exp, grasp, force)}")
+        if "side" in steps or "panel" in steps:
+            processed = processed if processed is not None else exp.processed(force)
         if "side" in steps:
-            if processed is None:
-                processed = exp.processed(force)
             done.append(f"side by side: {side_by_side(exp, grasp, processed, force)}")
+        if "panel" in steps:
+            done.append(f"panel: {panel_only(exp, grasp, processed, force)}")
         print(f"  {grasp.label:12s} {grasp.trial.get('name', ''):14s} " + "; ".join(done)
               + f"  [{time.monotonic() - t:.1f} s]")
     print(f"  Summary: {write_summary(exp, grasps)}")
@@ -236,14 +355,15 @@ def status(root: Path) -> None:
     if not experiments:
         print(f"No experiments in {root} (set GRIPPER_DATA_DIR or --data-dir)")
         return
-    print(f"Experiments in {root}:")
+    shared = root / ex.CONFIG_NAME
+    print(f"Experiments in {root} (shared settings: {shared.name if shared.exists() else 'none, --init writes it'}):")
     for path in experiments:
         config = path / ex.CONFIG_NAME
         if not config.exists():
             print(f"  {path.name}: no {ex.CONFIG_NAME} (--init)")
             continue
         try:
-            cfg = ex.load_config(config)
+            cfg = ex.load_settings(path)
         except (OSError, ValueError) as e:
             print(f"  {path.name}: {e}")
             continue
@@ -257,6 +377,10 @@ def status(root: Path) -> None:
 
 def init(exp_dir: Path, videos_dirs, force: bool) -> None:
     exp = ex.Experiment(Path(exp_dir).resolve())  # Default settings: the existing file is not read (it may be broken)
+    shared = ex.shared_config_path(exp.dir)
+    if not shared.exists():
+        shared.write_text(ex.draft_shared_config(exp))
+        print(f"  Wrote the shared settings {shared}")
     if exp.config_path.exists() and not force:
         print(f"  {exp.config_path} exists (--force to write it again)")
         return
@@ -279,7 +403,8 @@ def main(argv=None):
     parser.add_argument("--init", action="store_true", help="write a first processing.yaml (not over one, unless --force)")
     parser.add_argument("--videos-dir", type=Path, action="append",
                         help="--init: also assign the videos of this folder (default: <data dir>/videos)")
-    parser.add_argument("--steps", nargs="+", choices=STEPS, default=list(STEPS), help="default: all")
+    parser.add_argument("--steps", nargs="+", choices=STEPS, default=list(DEFAULT_STEPS),
+                        help="extract, side (default: both); panel: the drawing alone, to check it (no video needed)")
     parser.add_argument("--grasps", nargs="+", default=[], help="only these grasps (labels or indices)")
     parser.add_argument("--force", action="store_true", help="make everything again (else: skip what is up to date)")
     args = parser.parse_args(argv)

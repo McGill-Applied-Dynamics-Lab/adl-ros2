@@ -1,159 +1,220 @@
-"""The gripper seen from the camera, its holes coloured by their amplitude: the panel of the side-by-side videos.
+"""The waveguide on the finger pad, its holes coloured by their amplitude: the panel of the grasp videos.
 
-Two fingers, their gap following the gripper width; on each finger's inner face its holes (`fingers`: base to tip),
-placed by their position along the waveguide (`hole_cm`, from the calibration), coloured from white (0) through
-orange to vermillion (`max_amplitude`), outlined dark when covered (above `threshold`). Fingertip holes, if any, are
-a row under the fingers. Text lines on top, the colour scale at the bottom. Drawn with PIL; `render()` returns a BGR
-image (OpenCV, the video writers).
+The same scheme as the paper figure (WAVEGUIDE_HOLES_PROJECT paper_analysis/05_gripper_demo.ipynb, `draw_waveguide`):
+the U-shaped waveguide (one leg down each side of the pad, the arc around the fingertip), its holes on a uniform
+grid, coloured with the paper's sequential map (`cmap_by`, 0 to `max_amplitude`), outlined black when reported
+(above `threshold`), the hole numbers at the ends of the legs; a colour bar ("Amplitude") on the right. Same font:
+Computer Modern (matplotlib's cmr10 and its cm math, so no LaTeX is needed for each frame) and the paper's tick
+style (styles/purelinestyle.mplstyle).
+
+Optional (`trace`): under it, the amplitude of the grasp's holes over time, as the figure's panel (b) (the holes
+reported while held, the threshold dashed, the closing / holding / opening shaded), drawn up to the frame's time
+(a cursor there); the axes are those of the whole grasp.
+
+`GripperPanel(...).render(amplitudes, lines, t)` returns a BGR image (OpenCV, the video writers). Only the holes and
+the text change from one frame to the next: the rest is drawn once (matplotlib blitting).
 """
 
-from pathlib import Path
+from dataclasses import dataclass, field
 
 import numpy as np
 
-# The colour scale of replay_gripper.py (white, orange, vermillion; Okabe-Ito)
-SCALE = ((0.0, (255, 255, 255)), (0.5, (230, 159, 0)), (1.0, (213, 94, 0)))
-BACKGROUND, INK, MUTED, FINGER, COVERED = (255, 255, 255), (34, 34, 34), (107, 107, 107), (205, 205, 205), (40, 40, 40)
+# The paper's sequential colour map (styles/plot_template.ipynb, cmap_by)
+CMAP_BY = ['#FEFBE9', '#FCF7D5', '#F5F3C1', '#EAF0B5', '#DDECBF', '#D0E7CA', '#C2E3D2', '#B5DDD8', '#A8D8DC',
+           '#9BD2E1', '#8DCBE4', '#81C4E7', '#7BBCE7', '#7EB2E4', '#88A5DD', '#9398D2', '#9B8AC4', '#9D7DB2',
+           '#9A709E', '#906388', '#805770', '#684957', '#46353A']
+# The paper's style (purelinestyle.mplstyle) without LaTeX: Computer Modern from matplotlib's own fonts
+STYLE = {
+    "font.family": "serif", "font.serif": ["cmr10"], "mathtext.fontset": "cm", "axes.unicode_minus": False,
+    "axes.formatter.use_mathtext": True, "font.size": 8,
+    "axes.linewidth": 0.5, "xtick.direction": "in", "xtick.major.size": 3, "xtick.major.width": 0.5,
+    "xtick.minor.size": 1.5, "xtick.minor.width": 0.5, "xtick.minor.visible": True, "xtick.top": True,
+    "ytick.direction": "in", "ytick.major.size": 3,
+    "ytick.major.width": 0.5, "ytick.minor.size": 1.5, "ytick.minor.width": 0.5, "ytick.minor.visible": True,
+    "ytick.right": True, "legend.frameon": False,
+}
+TUBE, LABEL, UNREPORTED = "0.78", "0.35", "0.6"
+LEG_GAP = 3.4  # Distance between the legs, in hole spacings (as the figure's cells)
+X_LIM = (-0.65, 1.65)  # The legs at x = 0 and 1, room for the hole numbers
+LINE_H = 0.042  # Height of a text line [fraction of the panel]
+PHASE_SHADES = {"Closing": "0.95", "Holding": "0.80", "Opening": "0.89"}  # As the figure's panel (b)
+TRACE_COLOR_RANGE = (0.5, 1.0)  # Part of cmap_by the trace lines are drawn from (the strongest hole lightest)
+DESIGN_HEIGHT_IN = 4.0  # The panel is laid out at this height [in]: the fonts (pt) scale with the video's height
+
+
+def amplitude_cmap():
+    from matplotlib.colors import LinearSegmentedColormap
+
+    return LinearSegmentedColormap.from_list("cmap_by", CMAP_BY)
 
 
 def amplitude_color(amplitude: float, max_amplitude: float) -> tuple:
-    x = float(np.clip(amplitude / max_amplitude if max_amplitude > 0 else 0.0, 0.0, 1.0))
-    for (x0, c0), (x1, c1) in zip(SCALE[:-1], SCALE[1:]):
-        if x <= x1:
-            f = (x - x0) / (x1 - x0)
-            return tuple(int(round(a + f * (b - a))) for a, b in zip(c0, c1))
-    return SCALE[-1][1]
+    """RGB (0-255) of an amplitude on the colour scale."""
+    rgba = amplitude_cmap()(float(np.clip(amplitude / max_amplitude if max_amplitude > 0 else 0.0, 0.0, 1.0)))
+    return tuple(int(round(255 * c)) for c in rgba[:3])
 
 
-def _font(size: int):
-    from PIL import ImageFont
+def hole_positions(legs, tip_holes=()) -> dict:
+    """{hole: (x, y)} on the schematic: the first leg at x = 0, the second at x = 1, from the base (top) to the tip
+    (y = 0), one unit apart; fingertip holes, if any, along the arc between the legs (under y = 0)."""
+    positions = {}
+    for x, leg in zip((0.0, 1.0), legs):
+        for k, hole in enumerate(leg):
+            positions[int(hole)] = (x, float(len(leg) - 1 - k))
+    angles = np.linspace(np.pi, 2 * np.pi, len(tip_holes) + 2)[1:-1]
+    for hole, a in zip(tip_holes, angles):
+        positions[int(hole)] = (0.5 + 0.5 * np.cos(a), 0.6 * np.sin(a))
+    return positions
 
-    try:
-        import matplotlib
 
-        path = Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
-        return ImageFont.truetype(str(path), size)
-    except (ImportError, OSError):
-        return ImageFont.load_default()
+@dataclass
+class Trace:
+    """The amplitudes of a grasp over time, for the trace under the drawing (as the figure's panel (b))."""
+
+    t: np.ndarray  # (n,) time [s] (from the start of the grasp)
+    series: list  # [(hole, (n,) amplitudes)], the strongest hole first
+    spans: list = field(default_factory=list)  # [(start, end, "Closing" / "Holding" / "Opening")] [s]
 
 
 class GripperPanel:
-    """`render(amplitudes, width, lines)`: the panel (height x width, BGR uint8)."""
+    """`render(amplitudes, lines, t)`: the panel, `height` x `width` px, BGR uint8."""
 
-    def __init__(self, width: int, height: int, fingers, hole_cm: dict, threshold: float, max_amplitude: float,
-                 tip: str = "down", open_width: float = 0.08, tip_holes=(), header_lines: int = 5):
-        self.size, self.fingers, self.tip_holes = (int(width), int(height)), [tuple(f) for f in fingers], tuple(tip_holes)
-        self.threshold, self.max_amplitude, self.open_width = threshold, max_amplitude, open_width
-        self.tip, self.header_lines = tip, header_lines
-        w, h = self.size
-        self.font, self.small, self.title_font = _font(max(11, h // 42)), _font(max(9, h // 56)), _font(max(12, h // 34))
-        line_h = int(max(12, h // 34) * 1.35)
-        self.header = int(0.02 * h) + header_lines * line_h + int(0.02 * h)  # Text lines
-        self.footer = int(0.11 * h)  # Colour scale
-        tips_row = int(0.07 * h) if self.tip_holes else 0
-        self.top, self.bottom = self.header + int(0.08 * h), h - self.footer - tips_row - int(0.04 * h)
-        self.finger_w = max(18, int(0.13 * w))
-        self.max_gap = int(0.42 * w)
+    def __init__(self, width: int, height: int, legs, threshold: float, max_amplitude: float, tip: str = "down",
+                 tip_holes=(), labels: str = "ends", header_lines: int = 1, trace: Trace | None = None):
+        import matplotlib
 
-        # Along each finger: s in [0, 1] from the base to the tip, by the holes' positions on the waveguide
-        spans = []
-        for holes in self.fingers:
-            cm = [hole_cm.get(int(hh), float(k)) for k, hh in enumerate(holes)]
-            spans.append(abs(cm[-1] - cm[0]) if len(cm) > 1 else 1.0)
-        length = max(max(spans), 1e-6) * 1.3  # The finger is longer than its holes: room at both ends
-        self.along = {}
-        for holes in self.fingers:
-            base = hole_cm.get(int(holes[0]), 0.0)
-            for k, hole in enumerate(holes):
-                d = abs(hole_cm.get(int(hole), base + k) - base)
-                self.along[int(hole)] = (0.1 * length + d) / length
-        spacing = min((abs(hole_cm.get(int(b), 1.0) - hole_cm.get(int(a), 0.0)) for f in self.fingers
-                       for a, b in zip(f[:-1], f[1:])), default=1.0)
-        self.radius = int(np.clip(0.42 * spacing / length * (self.bottom - self.top), 4, 0.42 * self.finger_w))
-        self._static = self._draw_static()
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.cm import ScalarMappable
+        from matplotlib.colors import Normalize
+        from matplotlib.lines import Line2D
 
-    def _y(self, s: float) -> float:
-        """Image row of the point s (0: finger base, 1: tip)."""
-        s = s if self.tip == "down" else 1.0 - s
-        return self.top + s * (self.bottom - self.top)
+        self.size, self.legs = (int(width), int(height)), [tuple(int(h) for h in leg) for leg in legs]
+        self.threshold, self.max_amplitude, self.cmap = threshold, max_amplitude, amplitude_cmap()
+        self.positions = hole_positions(self.legs, tip_holes)
+        self.holes = list(self.positions)
+        dpi = height / DESIGN_HEIGHT_IN
+        with plt.rc_context(STYLE):
+            self.fig = plt.figure(figsize=(width / dpi, height / dpi), dpi=dpi, facecolor="white")
+            top = 1.0 - 0.03 - LINE_H * header_lines - 0.03  # Under the text lines
+            bottom = 0.40 if trace is not None else 0.08  # Over the legend (and the trace)
+            n = max(len(leg) for leg in self.legs)
+            # The axes: the legs at x = 0 and 1 (LEG_GAP hole spacings apart), y from -0.9 to n - 0.1; as large as
+            # the height or the width (70%, the colour bar on the right) allows
+            span_x = X_LIM[1] - X_LIM[0]
+            unit_y = min((top - bottom) * height / (n + 0.8), 0.70 * width / (span_x * LEG_GAP))  # Hole spacing [px]
+            ax_w, ax_h = span_x * LEG_GAP * unit_y / width, (n + 0.8) * unit_y / height
+            ax_bottom = bottom + (top - bottom - ax_h) / 2
+            ax = self.fig.add_axes((0.38 - ax_w / 2, ax_bottom, ax_w, ax_h))
+            ax.set_xlim(*X_LIM)
+            ax.set_ylim(-0.9, n - 1 + 0.9)
+            ax.axis("off")
+            if tip == "up":
+                ax.invert_yaxis()
+            unit_pt = unit_y * 72 / dpi  # The hole spacing [pt]
+            hole_d = 0.73 * unit_pt  # Hole diameter [pt]: as the figure (s = 22: 4.7 pt holes, 6.4 pt apart)
+            self.lw_reported, self.lw_other = 0.28 * hole_d, 0.085 * hole_d
+            tube = dict(color=TUBE, lw=0.62 * hole_d, solid_capstyle="round", zorder=0)
+            for x in (0.0, 1.0):
+                ax.plot([x, x], [n - 1 + 0.6, 0], **tube)
+            arc = np.linspace(np.pi, 2 * np.pi, 40)
+            ax.plot(0.5 + 0.5 * np.cos(arc), 0.6 * np.sin(arc), **tube)
+            xy = np.array([self.positions[h] for h in self.holes])
+            self.scatter = ax.scatter(xy[:, 0], xy[:, 1], s=hole_d ** 2, color=self.cmap(0.0),
+                                      edgecolors=UNREPORTED, linewidths=self.lw_other, zorder=2, animated=True)
+            ends = [leg[0] for leg in self.legs] + [leg[-1] for leg in self.legs]
+            for hole in self.holes if labels == "all" else ends:
+                if hole not in self.positions:
+                    continue
+                x, y = self.positions[hole]
+                left = x < 0.5
+                ax.text(x + (-0.2 if left else 0.2), y, str(hole), ha="right" if left else "left", va="center",
+                        color=LABEL, fontsize=7.5)
+            cax = self.fig.add_axes((0.80, ax_bottom + 0.25 * ax_h, 0.035, 0.6 * ax_h))
+            # Under the colour bar: out of the way of the drawing and the trace
+            self.fig.legend(handles=[Line2D([], [], ls="none", marker="o", mfc=self.cmap(0.6), mec="k", mew=1.3, ms=5,
+                                            label=f"Reported (${'>'}\\,{threshold:g}$)")],
+                            loc="upper center", bbox_to_anchor=(0.79, ax_bottom + 0.2 * ax_h), fontsize=7.5,
+                            handletextpad=0.3, borderaxespad=0)
+            bar = self.fig.colorbar(ScalarMappable(Normalize(0, max_amplitude), self.cmap), cax=cax, label="Amplitude")
+            bar.set_ticks(np.linspace(0, max_amplitude, 6))  # As the figure: 0.0, 0.2, ... 1.0
+            bar.ax.yaxis.set_major_formatter("{x:.1f}")
+            self.texts = [
+                self.fig.text(0.05, 1.0 - 0.03 - LINE_H * k, "", ha="left", va="top", animated=True,
+                              fontsize=(9.5 if header_lines == 1 else 8.5) if k == 0 else 7.5,
+                              color="black" if k < header_lines - 1 or header_lines == 1 else LABEL)
+                for k in range(header_lines)
+            ]
+            self.ax, self.cursor, self.ax_trace = ax, None, None
+            if trace is not None:
+                self._draw_trace(trace)
+            self.fig.canvas.draw()
+            self._background = self.fig.canvas.copy_from_bbox(self.fig.bbox)
 
-    def _draw_static(self):
-        from PIL import Image, ImageDraw
+    def _draw_trace(self, trace: Trace) -> None:
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch
+        from matplotlib.ticker import MaxNLocator
 
-        w, h = self.size
-        image = Image.new("RGB", self.size, BACKGROUND)
-        draw = ImageDraw.Draw(image)
-        # Colour scale
-        x0, x1, y0 = int(0.12 * w), int(0.88 * w), h - self.footer + int(0.2 * self.footer)
-        bar_h = max(8, int(0.22 * self.footer))
-        for x in range(x0, x1):
-            draw.line([(x, y0), (x, y0 + bar_h)], fill=amplitude_color((x - x0) / (x1 - x0) * self.max_amplitude,
-                                                                       self.max_amplitude))
-        draw.rectangle([x0, y0, x1, y0 + bar_h], outline=MUTED)
-        xt = x0 + (x1 - x0) * self.threshold / self.max_amplitude
-        draw.line([(xt, y0 - 4), (xt, y0 + bar_h + 4)], fill=COVERED, width=2)
-        for value, anchor in ((0.0, "lt"), (self.max_amplitude, "rt")):
-            draw.text((x0 if value == 0 else x1, y0 + bar_h + 4), f"{value:g}", fill=MUTED, font=self.small, anchor=anchor)
-        draw.text((xt, y0 + bar_h + 4), f"covered > {self.threshold:g}", fill=INK, font=self.small, anchor="mt")
-        draw.text((w / 2, y0 - 6), "amplitude (1 = a calibration press)", fill=MUTED, font=self.small, anchor="mb")
-        return image
+        ax = self.fig.add_axes((0.15, 0.085, 0.80, 0.215))
+        for a, b, name in trace.spans:
+            ax.axvspan(a, b, color=PHASE_SHADES.get(name, "0.9"), lw=0, zorder=0)
+        colors = self.cmap(np.linspace(*TRACE_COLOR_RANGE, max(len(trace.series), 1)))
+        self._trace = trace
+        self.trace_lines = [ax.plot([], [], color=color, lw=1.2, zorder=2, animated=True)[0]  # Drawn up to the cursor
+                            for (_, values), color in zip(trace.series, colors)]
+        ax.axhline(self.threshold, color="k", lw=0.8, ls="--", zorder=3)
+        ax.set_xlim(trace.t[0], trace.t[-1])
+        top = max([self.threshold * 1.5] + [float(np.nanmax(v)) * 1.1 for _, v in trace.series if len(v)])
+        ax.set_ylim(0, top)
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=4, steps=[1, 2, 5, 10]))  # 0.1, 0.2, 0.5: exact with .1f
+        ax.yaxis.set_major_formatter("{x:.1f}")
+        ax.tick_params(axis="x", which="both", direction="in", top=True)
+        ax.minorticks_on()
+        ax.set_xlabel("Time (s)", labelpad=1)
+        ax.set_ylabel("Amplitude")
+        handles = [Line2D([], [], color=c, lw=1.2, label=f"Hole {h}") for (h, _), c in zip(trace.series, colors)]
+        handles += [Patch(color=PHASE_SHADES[name], label=name) for name in PHASE_SHADES
+                    if any(s[2] == name for s in trace.spans)]
+        ax.legend(handles=handles, loc="lower left", bbox_to_anchor=(0.0, 1.01), ncol=min(len(handles), 4),
+                  fontsize=6.5, handlelength=1.4, columnspacing=0.9, handletextpad=0.4, borderaxespad=0.1)
+        self.cursor = ax.axvline(trace.t[0], color="k", lw=1.0, zorder=4, animated=True)
+        self.ax_trace = ax
 
-    def finger_boxes(self, width_m: float | None) -> list:
-        """[(x_left, x_right)] of the two fingers for the gripper width `width_m` (None: half open)."""
-        w = self.size[0]
-        frac = 0.5 if width_m is None or not np.isfinite(width_m) else float(np.clip(width_m / self.open_width, 0, 1))
-        gap = int(2 * self.radius + 4 + frac * (self.max_gap - 2 * self.radius - 4))
-        left_inner, right_inner = w // 2 - gap // 2, w // 2 + gap // 2
-        return [(left_inner - self.finger_w, left_inner), (right_inner, right_inner + self.finger_w)]
+    def render(self, amplitudes: dict, lines=(), t: float | None = None) -> np.ndarray:
+        """`amplitudes`: {hole: amplitude} (missing: 0); `lines`: the text on top (the first one the title, the last
+        of `header_lines` greyed if more than one); `t`: the trace's cursor [s, its time axis]."""
+        a = np.array([float(amplitudes.get(h, 0.0)) for h in self.holes])
+        reported = a > self.threshold
+        self.scatter.set_facecolors(self.cmap(np.clip(a / self.max_amplitude, 0.0, 1.0)))
+        self.scatter.set_edgecolors(["k" if r else UNREPORTED for r in reported])
+        self.scatter.set_linewidths([self.lw_reported if r else self.lw_other for r in reported])
+        for text, line in zip(self.texts, list(lines) + [""] * len(self.texts)):
+            text.set_text(line)
+        canvas = self.fig.canvas
+        canvas.restore_region(self._background)
+        self.ax.draw_artist(self.scatter)
+        for text in self.texts:
+            self.fig.draw_artist(text)
+        if self.cursor is not None:
+            trace = self._trace
+            k = len(trace.t) if t is None else int(np.searchsorted(trace.t, t, side="right"))
+            for line, (_, values) in zip(self.trace_lines, trace.series):
+                line.set_data(trace.t[:k], values[:k])
+                self.ax_trace.draw_artist(line)
+            if t is not None:
+                self.cursor.set_xdata([t, t])
+                self.ax_trace.draw_artist(self.cursor)
+        image = np.asarray(canvas.buffer_rgba())[..., :3]
+        return np.ascontiguousarray(image[..., ::-1])
 
-    def hole_centers(self, width_m: float | None) -> dict:
-        """{hole: (x, y)} of the face holes on the image, on the inner face of their finger."""
-        boxes, centers = self.finger_boxes(width_m), {}
-        for side, holes in enumerate(self.fingers):
-            x = boxes[side][1] if side == 0 else boxes[side][0]
-            for hole in holes:
-                centers[int(hole)] = (x, self._y(self.along[int(hole)]))
-        return centers
+    def hole_centers(self) -> dict:
+        """{hole: (x, y)} of the holes in the image [px from the top left]."""
+        h = self.size[1]
+        return {hole: (x, h - y) for hole, (x, y) in
+                zip(self.holes, self.ax.transData.transform([self.positions[k] for k in self.holes]))}
 
-    def render(self, amplitudes: dict, width_m: float | None = None, lines=()) -> np.ndarray:
-        """`amplitudes`: {hole: amplitude} (missing: 0); `lines`: text on top (the first one larger)."""
-        from PIL import ImageDraw
+    def close(self) -> None:
+        import matplotlib.pyplot as plt
 
-        image = self._static.copy()
-        draw = ImageDraw.Draw(image)
-        w, h = self.size
-        boxes = self.finger_boxes(width_m)
-        y_base, y_tip = self._y(0.0), self._y(1.0)
-        y_a, y_b = min(y_base, y_tip), max(y_base, y_tip)
-        for x0, x1 in boxes:
-            draw.rounded_rectangle([x0, y_a - 0.04 * (y_b - y_a), x1, y_b], radius=self.finger_w // 4, fill=FINGER)
-        # The gripper body at the finger bases
-        body_y = y_a - 0.04 * (y_b - y_a) if self.tip == "down" else y_b
-        body_h = 0.06 * (y_b - y_a)
-        draw.rectangle([boxes[0][0] - 6, body_y - body_h, boxes[1][1] + 6, body_y] if self.tip == "down"
-                       else [boxes[0][0] - 6, body_y, boxes[1][1] + 6, body_y + body_h], fill=(170, 170, 170))
-        centers = self.hole_centers(width_m)
-        for side, holes in enumerate(self.fingers):
-            for hole in holes:
-                x, y = centers[int(hole)]
-                self._hole(draw, x, y, amplitudes.get(int(hole), 0.0))
-                label_x = boxes[side][0] - 6 if side == 0 else boxes[side][1] + 6
-                draw.text((label_x, y), str(hole), fill=MUTED, font=self.small, anchor="rm" if side == 0 else "lm")
-        if self.tip_holes:  # A row under the fingers
-            n, y = len(self.tip_holes), (y_b if self.tip == "down" else y_a) + (1 if self.tip == "down" else -1) * 0.05 * h
-            for k, hole in enumerate(self.tip_holes):
-                x = boxes[0][0] + (k + 0.5) / n * (boxes[1][1] - boxes[0][0])
-                self._hole(draw, x, y, amplitudes.get(int(hole), 0.0))
-                draw.text((x, y + self.radius + 2), str(hole), fill=MUTED, font=self.small, anchor="mt")
-        y = int(0.02 * h)
-        line_h = (self.header - int(0.04 * h)) // max(1, self.header_lines)
-        for k, line in enumerate(lines[: self.header_lines]):
-            draw.text((int(0.04 * w), y), line, fill=INK if k < 3 else MUTED, font=self.title_font if k == 0 else self.font)
-            y += line_h
-        return np.asarray(image)[..., ::-1].copy()
-
-    def _hole(self, draw, x, y, amplitude):
-        r = self.radius
-        covered = amplitude > self.threshold
-        draw.ellipse([x - r, y - r, x + r, y + r], fill=amplitude_color(amplitude, self.max_amplitude),
-                     outline=COVERED if covered else MUTED, width=3 if covered else 1)
+        plt.close(self.fig)

@@ -81,12 +81,12 @@ def test_config_and_set_video_sync(tmp_path):
         "    offset_s: 2.0\n"
         "\n"
         "processing: {phase_deg: 20, calibration: cal.npz}\n"
-        "drawing: {fingers: [[1, 2], [4, 3]], tip: up}\n"
+        "drawing: {legs: [[1, 2], [4, 3]], tip: up, labels: all}\n"
     )
     cfg = ex.load_config(path)
     assert [v.file for v in cfg.videos] == ["a.mp4", "b[1].mp4"] and cfg.videos[1].synced is False
     assert cfg.processing.phase_deg == 20 and cfg.processing.calibration == (tmp_path / "cal.npz").resolve()
-    assert cfg.drawing.fingers == ((1, 2), (4, 3)) and cfg.clips.fps == 30.0
+    assert cfg.drawing.legs == ((1, 2), (4, 3)) and cfg.drawing.labels == "all" and cfg.clips.fps == 30.0
 
     ex.set_video_sync(path, "a.mp4", 1.23456)
     ex.set_video_sync(path, "b[1].mp4", -0.5)  # No synced key: added to its entry
@@ -104,6 +104,23 @@ def test_config_and_set_video_sync(tmp_path):
     path.write_text("videos:\n  - {offset_s: 1}\n")
     with pytest.raises(ValueError, match="needs a file"):
         ex.load_config(path)
+
+
+def test_shared_settings(tmp_path):
+    root = tmp_path / "data"
+    exp_dir = root / "20261130-120000"
+    exp_dir.mkdir(parents=True)
+    (root / ex.CONFIG_NAME).write_text("processing: {threshold: 0.6, phase_deg: 20, calibration: cals/x.npz}\n"
+                                       "clips: {fps: 25}\n")
+    assert ex.load_settings(exp_dir).processing.threshold == 0.6  # No file of its own: the shared settings
+    (exp_dir / ex.CONFIG_NAME).write_text("videos:\n  - {file: a.mp4, offset_s: 1.0}\nprocessing: {threshold: 0.7}\n")
+    cfg = ex.load_settings(exp_dir)
+    assert cfg.processing.threshold == 0.7 and cfg.processing.phase_deg == 20  # Only the keys it gives
+    assert cfg.processing.calibration == (root / "cals" / "x.npz").resolve()  # From the shared file's folder
+    assert cfg.clips.fps == 25 and cfg.clips.pad_before_s == 0.5 and [v.file for v in cfg.videos] == ["a.mp4"]
+    (root / ex.CONFIG_NAME).write_text("videos: []\n")
+    with pytest.raises(ValueError, match="unknown"):  # The videos are each experiment's
+        ex.load_settings(exp_dir)
 
 
 def test_find_experiments(experiment, monkeypatch):
@@ -124,7 +141,9 @@ def test_init_and_process(experiment, capsys):
     draft = np.floor(run.t0_wall) - 1.0 - run.t0_wall
     assert [v.file for v in exp.config.videos] == [name]
     assert exp.config.videos[0].offset_s == pytest.approx(draft, abs=1e-3) and not exp.config.videos[0].synced
-    assert exp.config.drawing.fingers == (tuple(range(1, 11)), tuple(range(29, 19, -1)))  # gripper_29, base -> tip
+    assert exp.config.drawing.legs == (tuple(range(1, 11)), tuple(range(29, 19, -1)))  # gripper_29, palm -> tip
+    shared = root / ex.CONFIG_NAME  # The settings: in the shared file, not in the experiment's
+    assert "legs: [[1, 2" in shared.read_text() and "\nprocessing:" not in exp.config_path.read_text()
     pv.main(["--init", *args])
     assert "exists" in capsys.readouterr().out  # Not written again without --force
     exp.config_path.write_text("sync: {old_key: 1}\n")  # Broken: --force writes it again anyway
@@ -144,10 +163,11 @@ def test_init_and_process(experiment, capsys):
     # Clip frame k is at run 1.5 + k / 30 s, video 2.5 + k / 30 s: the video's frame floor(20 (2.5 + k / 30))
     assert found == [int(np.floor(VIDEO_FPS * (2.5 + k / 30) + 1e-6)) for k in range(135)]
 
+    assert "threshold: 0.5" in (exp_dir / "processing" / "settings.yaml").read_text()  # The settings in effect
     side = exp_dir / "processing" / "side_by_side" / "grasp_00.mp4"
     capture = cv2.VideoCapture(str(side))
     assert int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)) == 960
-    assert int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)) == 1280 + 460  # 64 x 48 scaled to 960 high, the panel
+    assert int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)) == 1280 + 720  # 64 x 48 scaled to 960 high, the panel
     assert (exp_dir / "processing" / "processed.npz").exists()
     rows = (exp_dir / "processing" / "grasps.csv").read_text().splitlines()
     assert len(rows) == 2 and rows[1].startswith("grasp_00,0,") and "side_by_side/grasp_00.mp4" in rows[1]
@@ -162,6 +182,12 @@ def test_init_and_process(experiment, capsys):
     assert "clip: up to date; side by side: made" in capsys.readouterr().out
     pv.main([*args, "--force", "--grasps", "0"])
     assert "extracted" in capsys.readouterr().out
+
+    shared.write_text(shared.read_text().replace("panel_width: 720", "panel_width: 400"))  # Shared: made again
+    pv.main(args)
+    assert "clip: up to date; side by side: made" in capsys.readouterr().out
+    capture = cv2.VideoCapture(str(side))
+    assert int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)) == 1280 + 400
 
     pv.main(["--data-dir", str(root)])  # The status
     assert f"{exp_dir.name}: 1 videos (1 present, 1 synced), 1 clips, 1 side-by-side" in capsys.readouterr().out
@@ -182,20 +208,57 @@ def test_video_for_needs_the_grasp(experiment):
 
 
 def test_gripper_panel():
-    hole_cm = {h: 25.0 + h for h in range(1, 15)}
-    panel = GripperPanel(400, 600, [(1, 2, 3), (6, 5, 4)], hole_cm, threshold=0.5, max_amplitude=1.5)
-    image = panel.render({2: 1.5, 5: 0.2}, 0.04, ["title", "line"])
-    assert image.shape == (600, 400, 3) and image.dtype == np.uint8
-    centers = panel.hole_centers(0.04)
-    bgr = lambda h: image[int(centers[h][1]), int(centers[h][0])]  # noqa: E731
-    assert tuple(bgr(2)[::-1]) == amplitude_color(1.5, 1.5) == (213, 94, 0)
-    assert tuple(bgr(1)[::-1]) == (255, 255, 255)
-    assert centers[1][0] < centers[6][0] and centers[1][1] < centers[3][1]  # Left finger; the tips down
-    assert abs(centers[1][1] - centers[6][1]) < 1  # Same distance from the base on both fingers
-    wide, narrow = panel.hole_centers(0.08), panel.hole_centers(0.0)
-    assert wide[6][0] - wide[1][0] > narrow[6][0] - narrow[1][0]
-    up = GripperPanel(400, 600, [(1, 2, 3), (6, 5, 4)], hole_cm, 0.5, 1.5, tip="up").hole_centers(0.04)
-    assert up[1][1] > up[3][1]
+    panel = GripperPanel(500, 800, [(1, 2, 3), (6, 5, 4)], threshold=0.3, max_amplitude=1.0)
+    image = panel.render({2: 1.0, 5: 0.1}, ["title", "line"])
+    assert image.shape == (800, 500, 3) and image.dtype == np.uint8
+    centers = panel.hole_centers()
+    bgr = lambda h: image[int(round(centers[h][1])), int(round(centers[h][0]))]  # noqa: E731
+    assert tuple(bgr(2)[::-1]) == pytest.approx(amplitude_color(1.0, 1.0), abs=2)  # The top of the paper's map
+    assert amplitude_color(1.0, 1.0) == (70, 53, 58) and amplitude_color(0.0, 1.0) == (254, 251, 233)
+    assert tuple(bgr(1)[::-1]) == pytest.approx(amplitude_color(0.0, 1.0), abs=2)
+    assert centers[1][0] < centers[6][0] and centers[1][1] < centers[3][1]  # The first leg left; the tip down
+    assert abs(centers[1][1] - centers[6][1]) < 1  # The palm ends level
+    again = panel.render({}, [])  # Each frame from the same background: nothing left from the last one
+    assert tuple(again[int(round(centers[2][1])), int(round(centers[2][0]))][::-1]) == pytest.approx((254, 251, 233), abs=2)
+    panel.close()
+    from gripper_drawing import Trace
+
+    t = np.linspace(0, 10, 50)
+    traced = GripperPanel(500, 800, [(1, 2, 3), (6, 5, 4)], 0.3, 1.0, header_lines=5,
+                          trace=Trace(t, [(2, np.sin(t) ** 2)], [(1.0, 4.0, "Closing"), (4.0, 6.0, "Holding")]))
+    a, b = traced.render({}, ["a"] * 5, 2.0), traced.render({}, ["a"] * 5, 8.0)
+    assert a.shape == (800, 500, 3) and (a != b).any()  # The cursor moved
+    assert traced.hole_centers()[3][1] < 0.6 * 800  # The drawing over the trace
+    traced.close()
+    up = GripperPanel(500, 800, [(1, 2, 3), (6, 5, 4)], 0.3, 1.0, tip="up", tip_holes=(7, 8), labels="all")
+    centers = up.hole_centers()
+    assert centers[1][1] > centers[3][1] and set(centers) == {1, 2, 3, 4, 5, 6, 7, 8}
+    up.close()
+
+
+def test_panel_step(experiment, capsys):
+    root, exp_dir, name = experiment
+    args = ["--data-dir", str(root), exp_dir.name]
+    pv.main(["--init", *args])
+    pv.main([*args, "--steps", "panel"])  # No video needed
+    assert "panel: made" in capsys.readouterr().out
+    out = exp_dir / "processing" / "panel" / "grasp_00.mp4"
+    capture = cv2.VideoCapture(str(out))
+    assert int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)) == 720 and int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT)) == 960
+    assert int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) == 135 and out.with_suffix(".png").exists()
+    pv.main([*args, "--steps", "panel"])
+    assert "panel: up to date" in capsys.readouterr().out
+    exp = ex.Experiment.open(exp_dir)
+    grasp, processed = exp.grasps()[0], exp.processed()
+    trace = pv.grasp_trace(grasp, processed, 0.5)
+    assert {h for h, _ in trace.series} == {5, 25}  # The holes pressed (no t_closed here: their maximum)
+    assert trace.t[0] == pytest.approx(-0.5, abs=0.06) and trace.spans == []  # No t_closed: no phases
+    shared = root / ex.CONFIG_NAME
+    shared.write_text(shared.read_text().replace("text: demo", "text: debug").replace("trace: false", "trace: true"))
+    pv.main([*args, "--steps", "panel"])  # The settings changed: made again
+    assert "panel: made" in capsys.readouterr().out
+    assert pv._position({"lateral": -0.025, "depth": 0.03}) == "$-$25 mm offset, 30 mm depth"
+    assert pv._position({"lateral": 0.025, "depth": 0.07}) == "+25 mm offset, 70 mm depth"
 
 
 def test_references():

@@ -4,14 +4,17 @@ An experiment is a run folder under the data folder (`$GRIPPER_DATA_DIR`, defaul
 
     <experiment>/samples.mcap, metadata.json, ...   the recording
     <experiment>/videos/                             the videos taken during it (phone, ...)
-    <experiment>/processing.yaml                     how to process it (`ExperimentConfig`)
+    <experiment>/processing.yaml                     its videos, and its own settings if any
+    processing.yaml (in the data folder)             the settings of all the experiments
     <experiment>/processing/                         everything the analysis scripts make
 
 Times: "run time" is s from the run start (the first raw frame, as replay_gripper.py); "video time" is s from a
 video's first frame (OpenCV's frame time, exact for variable frame rate phone videos). For each video,
 run time = video time + `offset_s`.
 
-`processing.yaml` (every section optional, unknown keys are errors):
+Settings (`load_settings`): the defaults, then <data dir>/processing.yaml (shared: every section but `videos`), then
+the experiment's processing.yaml (its `videos`, and any key that differs for it). Every section is optional, unknown
+keys are errors:
 
     videos:                       # the videos, in videos/
       - file: VID_20261130_191301.mp4
@@ -23,7 +26,8 @@ run time = video time + `offset_s`.
     drawing: {...}                # where the holes are on the drawing (`DrawingConfig`)
     sync: {...}                   # sync_video.py (`SyncConfig`)
 
-`python experiments/waveguide/analysis/process_videos.py --init EXP` writes a first one (videos assigned by time).
+`python experiments/waveguide/analysis/process_videos.py --init EXP` writes a first one (videos assigned by time), and
+the shared one if there is none.
 Nothing here imports ROS.
 """
 
@@ -94,24 +98,34 @@ class ClipConfig:
 @dataclass(frozen=True)
 class SideBySideConfig:
     height: int = 960  # Of the output [px]; the video is scaled to it
-    panel_width: int = 460  # Width of the gripper drawing [px]
+    panel_width: int = 720  # Width of the drawing [px]
     crf: int = 20
+    text: str = "demo"  # Over the drawing: "demo" (the cube's offset and depth) or "debug" (grasp, time, step, ...)
+    trace: bool = False  # Under the drawing: the amplitudes of the grasp's holes over time (the figure's panel (b))
+
+    def __post_init__(self):
+        if self.text not in ("demo", "debug"):
+            raise ValueError(f"side_by_side.text must be 'demo' or 'debug', not {self.text!r}")
 
 
 @dataclass(frozen=True)
 class DrawingConfig:
-    # The holes of each finger face, from the finger base to the tip, the left finger (as in the video) first;
-    # None: the face groups of the run's hole layout (holes.py), the second one reversed (the waveguide runs down one
-    # face, across the fingertips, up the other)
-    fingers: tuple | None = None
-    tip: str = "down"  # Where the fingertips point on the drawing: "down" or "up"
-    open_width: float = 0.08  # Gripper width drawn with the fingers furthest apart [m]
+    """The waveguide on the finger pad (gripper_drawing.py, as the paper figure): a U, one leg down each side of the
+    pad, joined around the fingertip."""
+
+    # The holes of each leg, from the palm to the fingertip, the left leg first; None: the face groups of the run's
+    # hole layout (holes.py), the second one reversed (the waveguide runs down one leg and up the other)
+    legs: tuple | None = None
+    tip: str = "down"  # Where the fingertip points on the drawing: "down" or "up"
+    labels: str = "ends"  # Hole numbers: "ends" (of each leg, as the figure) or "all"
 
     def __post_init__(self):
         if self.tip not in ("down", "up"):
             raise ValueError(f"drawing.tip must be 'down' or 'up', not {self.tip!r}")
-        if self.fingers is not None and len(self.fingers) != 2:
-            raise ValueError("drawing.fingers: two lists of holes (left finger, right finger)")
+        if self.labels not in ("ends", "all"):
+            raise ValueError(f"drawing.labels must be 'ends' or 'all', not {self.labels!r}")
+        if self.legs is not None and len(self.legs) != 2:
+            raise ValueError("drawing.legs: two lists of holes (left leg, right leg)")
 
 
 @dataclass(frozen=True)
@@ -131,16 +145,20 @@ class ExperimentConfig:
     sync: SyncConfig = SyncConfig()
 
 
-def load_config(path) -> ExperimentConfig:
-    """The settings in `path` (see the module docstring); defaults where missing."""
+def load_config(path, base: "ExperimentConfig | None" = None, shared: bool = False) -> ExperimentConfig:
+    """`base` (default: the defaults) with the settings in `path` (see the module docstring): only the keys given
+    change. `shared`: the file of the data folder, which cannot have `videos` (they are each experiment's)."""
     from pywg import config
 
     data = config.load(path) or {}
-    base = ExperimentConfig()
-    config.check_sections(data, [f.name for f in fields(base)], path)
+    base = ExperimentConfig() if base is None else base
+    config.check_sections(data, [f.name for f in fields(base) if not (shared and f.name == "videos")], path)
     values = {}
     for f in fields(base):
         if f.name == "videos":
+            if "videos" not in data:
+                values["videos"] = base.videos
+                continue
             entries = data.get("videos") or []
             if not isinstance(entries, list):
                 raise ValueError(f"{path}: videos: a list of {{file, offset_s, synced}}")
@@ -152,11 +170,26 @@ def load_config(path) -> ExperimentConfig:
         if f.name == "processing" and section.get("calibration") is not None:
             section["calibration"] = config.resolve_path(section["calibration"], path)
         values[f.name] = config.update(getattr(base, f.name), section, f"{path}: {f.name}")
-    if values["drawing"].fingers is not None:
-        values["drawing"] = replace(values["drawing"], fingers=tuple(tuple(int(h) for h in f) for f in values["drawing"].fingers))
+    if values["drawing"].legs is not None:
+        values["drawing"] = replace(values["drawing"], legs=tuple(tuple(int(h) for h in leg) for leg in values["drawing"].legs))
     if values["clips"].crop is not None and len(values["clips"].crop) != 4:
         raise ValueError(f"{path}: clips.crop: [x, y, width, height]")
     return replace(base, **values)
+
+
+def shared_config_path(exp_dir) -> Path:
+    """The settings shared by the experiments of a data folder: <data dir>/processing.yaml."""
+    return Path(exp_dir).parent / CONFIG_NAME
+
+
+def load_settings(exp_dir) -> ExperimentConfig:
+    """The settings of an experiment: the defaults, then the shared file (<data dir>/processing.yaml), then the
+    experiment's own processing.yaml (its videos, and any key that differs for it), each key overriding the last."""
+    cfg = ExperimentConfig()
+    if shared_config_path(exp_dir).exists():
+        cfg = load_config(shared_config_path(exp_dir), cfg, shared=True)
+    own = Path(exp_dir) / CONFIG_NAME
+    return load_config(own, cfg) if own.exists() else cfg
 
 
 def set_video_sync(path, file: str, offset_s: float, synced: bool = True) -> None:
@@ -351,7 +384,7 @@ class Experiment:
         path = Path(path).expanduser().resolve()
         config_path = path / CONFIG_NAME
         if config_path.exists():
-            return cls(path, load_config(config_path))
+            return cls(path, load_settings(path))
         if require_config:
             raise FileNotFoundError(f"{config_path} missing: write a first one with process_videos.py --init")
         return cls(path)
@@ -451,15 +484,15 @@ class Experiment:
         cal = pywg.load_calibration(self.config.processing.calibration or self.dir / "calibration_1.npz")
         return {int(h): float(c) for h, c in zip(cal["hole_ids"], cal["hole_cm"])}
 
-    def fingers(self) -> tuple:
-        """(left, right) finger holes, base to tip (`DrawingConfig.fingers`, else from the run's hole layout)."""
-        if self.config.drawing.fingers is not None:
-            return self.config.drawing.fingers
+    def legs(self) -> tuple:
+        """(left, right) leg holes, palm to fingertip (`DrawingConfig.legs`, else from the run's hole layout)."""
+        if self.config.drawing.legs is not None:
+            return self.config.drawing.legs
         layout = rg.run_layout(self.run, sorted(self.hole_cm))
         faces = [g.holes for g in layout.groups if g.role == FACE]
         if len(faces) != 2:
             raise ValueError(f"{self.name}: the hole layout {layout.name!r} has {len(faces)} finger faces: set "
-                             "drawing.fingers in processing.yaml")
+                             "drawing.legs in processing.yaml")
         return tuple(faces[0]), tuple(reversed(faces[1]))
 
     def tip_holes(self) -> tuple:
@@ -486,12 +519,12 @@ def assign_videos(run: rg.RunData, videos) -> list[tuple[Path, float]]:
 
 
 def draft_config(exp: Experiment, videos) -> str:
-    """The text of a first processing.yaml: the `videos` (paths) that overlap the run with their draft offsets (to
-    about a second: sync them with sync_video.py), and the default settings."""
-    from pywg import config
-
+    """The text of a first processing.yaml of an experiment: the `videos` (paths) that overlap the run, with their
+    draft offsets (to about a second: sync them with sync_video.py). The settings are in the shared file."""
     lines = [
-        f"# Processing of the experiment {exp.name} (experiments/waveguide/analysis/). Every key is optional.",
+        f"# Processing of the experiment {exp.name} (experiments/waveguide/analysis/).",
+        f"# The settings are in ../{CONFIG_NAME} (all the experiments); a section here overrides only the keys it",
+        "# gives, for this experiment, e.g.  processing: {threshold: 0.6}",
         "# Times: run time = s from the run start; video time = s from the video's first frame.",
         "",
         "videos:                       # in videos/",
@@ -505,6 +538,17 @@ def draft_config(exp: Experiment, videos) -> str:
         ]
     if not assigned:
         lines[-1] = "videos: []                   # none found: add {file, offset_s} entries (files in videos/)"
+    return "\n".join(lines) + "\n"
+
+
+def draft_shared_config(exp: Experiment) -> str:
+    """The text of a first <data dir>/processing.yaml: the default settings, the drawing from `exp`'s hole layout."""
+    from pywg import config
+
+    lines = [
+        "# Processing settings of all the experiments of this folder (experiments/waveguide/analysis/). Every key is",
+        "# optional. An experiment's own processing.yaml has its videos, and overrides any key here for itself.",
+    ]
 
     def section(name, value, comment=""):
         text = config.dump({name: plain(value)}).rstrip()
@@ -514,8 +558,8 @@ def draft_config(exp: Experiment, videos) -> str:
     lines += [""] + section("processing", default.processing, "# the nonneg fit (replay_gripper.py's processing section)")
     lines += [""] + section("clips", default.clips, "# processing/videos/grasp_<i>.mp4: t_start - pad to t_end + pad")
     lines += [""] + section("side_by_side", default.side_by_side, "# processing/side_by_side/grasp_<i>.mp4")
-    fingers = ", ".join("[" + ", ".join(str(h) for h in f) + "]" for f in exp.fingers())
-    lines += [""] + section("drawing", replace(default.drawing, fingers=None))
-    lines[lines.index("  fingers: null")] = f"  fingers: [{fingers}]  # holes base -> tip; the left finger (in the video) first"
+    legs = ", ".join("[" + ", ".join(str(h) for h in leg) + "]" for leg in exp.legs())
+    lines += [""] + section("drawing", replace(default.drawing, legs=None), "# the waveguide on the pad, as the paper figure")
+    lines[lines.index("  legs: null")] = f"  legs: [{legs}]  # holes palm -> fingertip; the left leg first"
     lines += [""] + section("sync", default.sync, "# sync_video.py")
     return "\n".join(lines) + "\n"
